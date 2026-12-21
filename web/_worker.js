@@ -404,13 +404,13 @@ async function createInvoice(q, kind, b) {
     const price = kind === 'purchase'
       ? (Number(it.unit_cost_cents) || Number(it.unit_price_cents) || 0)
       : (Number(it.unit_price_cents) || 0);
-    let cost = Number(it.unit_cost_cents) || 0;
-    if (!cost) {
-      if (kind === 'purchase') cost = price;
-      else if (it.variant_id) {
-        const v = await q('SELECT cost_price_cents FROM variants WHERE id = $1', [it.variant_id]);
-        cost = v.length ? Number(v[0].cost_price_cents) || 0 : 0;
-      }
+    let cost = 0;
+    if (kind === 'purchase') {
+      cost = Number(it.unit_cost_cents) || price;
+    } else if (it.variant_id) {
+      // a sale's cost is the item's stock cost, never the price the seller typed
+      const v = await q('SELECT cost_price_cents FROM variants WHERE id = $1', [it.variant_id]);
+      cost = v.length ? Number(v[0].cost_price_cents) || 0 : 0;
     }
     await q(`INSERT INTO invoice_items (invoice_id, kind, variant_id, product_name, qty, unit_price_cents, unit_cost_cents)
              VALUES ($1,$2,$3,$4,$5,$6,$7)`,
@@ -434,9 +434,21 @@ async function treasury(q) {
   const t = await q(`SELECT COALESCE(sum(CASE WHEN kind='sale' THEN total_cents END),0)::bigint AS sales_cents,
       COALESCE(sum(CASE WHEN kind='purchase' THEN total_cents END),0)::bigint AS purchases_cents,
       (SELECT COALESCE(sum(amount_cents),0) FROM payments)::bigint AS paid_cents,
-      (SELECT COALESCE(sum(i2.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i2.id),0)),0) FROM invoices i2)::bigint AS remaining_cents
+      (SELECT COALESCE(sum(i2.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i2.id),0)),0) FROM invoices i2)::bigint AS remaining_cents,
+      (SELECT COALESCE(sum(amount_cents),0) FROM expenses)::bigint AS expenses_cents
     FROM invoices`);
-  return { rows, totals: t[0] };
+  const moves = await q(`SELECT 'payment' AS src, p.id, p.invoice_id, COALESCE(i.invoice_number,'') AS doc,
+      COALESCE(i.kind,'') AS doc_kind, p.direction, p.amount_cents, p.method, COALESCE(p.note,'') AS note, p.paid_at AS at
+      FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id
+    UNION ALL
+    SELECT 'expense', e.id, NULL, '', 'expense', 'out', e.amount_cents, e.method,
+      COALESCE(NULLIF(e.description,''), e.category, ''), e.spent_at
+      FROM expenses e
+    ORDER BY at DESC, id DESC LIMIT 500`);
+  const tot = t[0];
+  const inC = moves.filter(m => m.direction === 'in').reduce((a, m) => a + Number(m.amount_cents), 0);
+  const outC = moves.filter(m => m.direction === 'out').reduce((a, m) => a + Number(m.amount_cents), 0);
+  return { rows, movements: moves, totals: { ...tot, cash_in_cents: inC, cash_out_cents: outC, net_cents: inC - outC } };
 }
 
 function periodStart(period) {
@@ -608,6 +620,16 @@ async function handleApi(request, env) {
     else if (a === 'customers' && method === 'POST') result = await createParty(q, 'customers', await request.json(), 'customer');
     else if ((a === 'factories' || a === 'customers') && method === 'DELETE') { await q(`DELETE FROM ${a} WHERE id = $1`, [b1]); result = { ok: true }; }
     else if (a === 'treasury' && method === 'GET') result = await treasury(q);
+    else if (a === 'cash-ledger' && method === 'GET') {
+      result = await q(`SELECT 'payment' AS src, p.id, p.invoice_id, COALESCE(i.invoice_number,'') AS doc,
+          COALESCE(i.kind,'') AS doc_kind, p.direction, p.amount_cents, p.method, COALESCE(p.note,'') AS note, p.paid_at AS at
+          FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id
+        UNION ALL
+        SELECT 'expense', e.id, NULL, '', 'expense', 'out', e.amount_cents, e.method,
+          COALESCE(NULLIF(e.description,''), e.category, ''), e.spent_at
+          FROM expenses e
+        ORDER BY at DESC, id DESC LIMIT 500`);
+    }
     else if (a === 'dashboard' && method === 'GET') result = await dashboard(q, url.searchParams.get('period') || 'all');
     else if (a === 'cashflow' && method === 'GET') result = await cashflow(q, url.searchParams.get('from'));
     else if (a === 'balance' && method === 'GET') result = await balance(q);
