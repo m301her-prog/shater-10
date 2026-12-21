@@ -7,8 +7,8 @@ on:
       - main
 
 env:
-  APP_VERSION_CODE: '5'
-  APP_VERSION_NAME: '1.2.4'
+  APP_VERSION_CODE: '6'
+  APP_VERSION_NAME: '1.2.5'
 
 jobs:
   build:
@@ -35,10 +35,9 @@ jobs:
           rm -f package-lock.json
           npm install --legacy-peer-deps
 
-      - name: 5. Stage web assets (the shipped app)
+      - name: 5. Build web app from source (vite)
         run: |
-          rm -rf dist
-          cp -r web dist
+          npm run build
           test -f dist/index.html
           test -f dist/_worker.js
 
