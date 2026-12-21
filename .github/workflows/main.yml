@@ -7,8 +7,8 @@ on:
       - main
 
 env:
-  APP_VERSION_CODE: '9'
-  APP_VERSION_NAME: '1.2.8'
+  APP_VERSION_CODE: '10'
+  APP_VERSION_NAME: '1.2.9'
 
 jobs:
   build:
@@ -51,7 +51,7 @@ jobs:
           RES_DIR="android/app/src/main/res"
           GRADLE="android/app/build.gradle"
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          sed -i 's|<string name="app_name">.*</string>|<string name="app_name">M L</string>|' "$STRINGS"
+          sed -i 's|<string name="app_name">.*</string>|<string name="app_name">M A</string>|' "$STRINGS"
           sed -i 's|namespace ".*"|namespace "com.shater.app"|' "$GRADLE"
           sed -i 's|applicationId ".*"|applicationId "com.shater.app"|' "$GRADLE"
           grep -q 'android.permission.INTERNET' "$MANIFEST" || sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET" />' "$MANIFEST"

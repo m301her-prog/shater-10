@@ -276,7 +276,24 @@ const getCookie = (req, n) => {
   return m ? decodeURIComponent(m[1]) : null;
 };
 
+const SESSION_TTL = 60 * 60 * 24 * 60; // 60 days
+async function createSession(env, u) {
+  const sid = [...crypto.getRandomValues(new Uint8Array(24))].map(b => b.toString(16).padStart(2, '0')).join('');
+  await env.SHATER_KV.put('sess:' + sid, JSON.stringify({ sub: u.sub, email: u.email, name: u.name }), { expirationTtl: SESSION_TTL });
+  return sid;
+}
+
 async function resolveUser(request, env) {
+  const sess = request.headers.get('x-shater-session') || getCookie(request, 'shater_sess');
+  if (sess) {
+    const raw = await env.SHATER_KV.get('sess:' + sess);
+    let s = null;
+    try { s = raw ? JSON.parse(raw) : null; } catch { s = null; }
+    if (!s || !s.sub) { const e = new Error('invalid token'); e.code = 'token_expired'; throw e; }
+    const schema = await schemaNameFor(s.sub);
+    await ensureSchema(env, schema);
+    return { schema, user: { sub: s.sub, email: s.email, name: s.name } };
+  }
   const cred = request.headers.get('x-shater-credential') || getCookie(request, 'shater_id');
   if (cred) {
     const u = await verifyToken(env, cred);
@@ -387,9 +404,17 @@ async function createInvoice(q, kind, b) {
     const price = kind === 'purchase'
       ? (Number(it.unit_cost_cents) || Number(it.unit_price_cents) || 0)
       : (Number(it.unit_price_cents) || 0);
+    let cost = Number(it.unit_cost_cents) || 0;
+    if (!cost) {
+      if (kind === 'purchase') cost = price;
+      else if (it.variant_id) {
+        const v = await q('SELECT cost_price_cents FROM variants WHERE id = $1', [it.variant_id]);
+        cost = v.length ? Number(v[0].cost_price_cents) || 0 : 0;
+      }
+    }
     await q(`INSERT INTO invoice_items (invoice_id, kind, variant_id, product_name, qty, unit_price_cents, unit_cost_cents)
              VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [id, kind, it.variant_id || null, it.product_name || null, Number(it.qty) || 0, price, Number(it.unit_cost_cents) || price]);
+      [id, kind, it.variant_id || null, it.product_name || null, Number(it.qty) || 0, price, cost]);
   }
   const paid = Number(b.paid_cents) || 0;
   if (paid > 0) {
@@ -547,12 +572,19 @@ async function handleApi(request, env) {
       const u = await verifyToken(env, b.credential);
       const schema = await schemaNameFor(u.sub);
       await ensureSchema(env, schema);
-      return json({ ok: true, email: u.email, name: u.name, schema });
+      const session = await createSession(env, u);
+      return json({ ok: true, session, email: u.email, name: u.name, schema });
     } catch { return err('توكن غير صالح', 401); }
   }
 
   let ctx;
-  try { ctx = await resolveUser(request, env); } catch (e) { return err('init: ' + String((e && e.message) || e), 500); }
+  try { ctx = await resolveUser(request, env); } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/invalid token|audience mismatch|no subject|invalid value/i.test(msg)) {
+      return json({ error: 'انتهت جلسة جوجل — سجّل الدخول تاني', code: 'token_expired' }, 401);
+    }
+    return err('تعذّر تجهيز مساحة البيانات: ' + msg, 500);
+  }
   const { schema } = ctx;
   const q = sqlFor(env, schema);
 
