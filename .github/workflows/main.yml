@@ -28,7 +28,8 @@ jobs:
 
       - name: 4. Install dependencies
         run: |
-          if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
+          rm -f package-lock.json
+          npm install --legacy-peer-deps
 
       - name: 5. Build web (dist)
         run: npm run build
