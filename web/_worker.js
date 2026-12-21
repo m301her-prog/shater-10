@@ -545,7 +545,9 @@ async function cashflow(q, fromISO) {
     bal += e.amount_cents;
     if (e.kind === 'expense') expC += Math.abs(e.amount_cents);
     else if (e.amount_cents >= 0) inC += e.amount_cents; else outC += Math.abs(e.amount_cents);
-    return { ...e, balance_cents: bal };
+    return { ...e, balance_cents: bal, ts: e.at, amount: e.amount_cents, balance: bal,
+      label: e.kind === 'expense' ? (e.note || 'مصروف') : (e.kind === 'sale' ? 'فاتورة بيع' : 'فاتورة شراء'),
+      party: e.party_name || '', reference: e.invoice_number || '' };
   });
   return { opening_cents: opening, closing_cents: bal, rows,
            totals: { in_cents: inC, out_cents: outC, expenses_cents: expC, net_cents: inC - outC - expC } };
