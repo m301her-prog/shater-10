@@ -85,9 +85,22 @@
     function isStandalone() {
       return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
     }
-    function showBtn() { if (!isStandalone() && btn) btn.style.display = 'inline-flex'; }
+    function isNative() {
+      try {
+        if (window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform()) return true;
+        if (window.androidBridge) return true;
+        if (location.protocol === 'capacitor:' || location.protocol === 'ionic:') return true;
+      } catch (e) {}
+      return false;
+    }
+    function showBtn() {
+      if (!btn) return;
+      if (isNative() || isStandalone()) { btn.style.display = 'none'; return; }
+      btn.style.display = 'inline-flex';
+    }
     function hideBtn() { if (btn) btn.style.display = 'none'; }
     window.addEventListener('beforeinstallprompt', function (e) {
+      if (isNative()) { hideBtn(); return; }
       e.preventDefault(); deferred = e; window.__maInstallAvailable = true; showBtn();
     });
     window.addEventListener('appinstalled', function () { deferred = null; hideBtn(); });
@@ -106,9 +119,10 @@
     });
     if (closeBtn) closeBtn.addEventListener('click', function () { help.style.display = 'none'; });
     // iOS/Safari never fires beforeinstallprompt, so offer the button with instructions there
+    if (isNative()) hideBtn();
     var uaAll = navigator.userAgent || '';
     var chromeLike = /Chrome\/|Chromium|Edg\//.test(uaAll) && !/OPR\/|Firefox/.test(uaAll);
-    if ((/iPad|iPhone|iPod/.test(uaAll) || chromeLike) && !isStandalone()) showBtn();
+    if (!isNative() && (/iPad|iPhone|iPod/.test(uaAll) || chromeLike) && !isStandalone()) showBtn();
     setTimeout(function () { if (deferred) showBtn(); }, 2500);
   })();
   </script>
