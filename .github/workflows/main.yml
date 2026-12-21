@@ -72,7 +72,8 @@ jobs:
               }
           }
           GRADLE
-          echo "\napply from: 'signing.gradle'\n" >> android/app/build.gradle
+          printf "\napply from: 'signing.gradle'\n" >> android/app/build.gradle
+          tail -3 android/app/build.gradle
 
       - name: 9. Build signed APK + AAB
         env:
