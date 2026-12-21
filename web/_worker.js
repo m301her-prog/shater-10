@@ -401,7 +401,8 @@ async function invoiceWithItems(q, id) {
   if (partyId) {
     const b = await q(`SELECT COALESCE(sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id = i.id),0)),0)::bigint AS v
                          FROM invoices i WHERE i.${col} = $1`, [partyId]);
-    partyBalance = Number(b[0].v);
+    const ob = await q(`SELECT COALESCE(opening_balance_cents,0)::bigint AS v FROM ${row.kind === 'purchase' ? 'factories' : 'customers'} WHERE id = $1`, [partyId]);
+    partyBalance = Number(b[0].v) + Number(ob.length ? ob[0].v : 0);
   }
   return { ...row, items, remaining_cents: remaining,
            party_balance_cents: partyBalance,
