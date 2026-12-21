@@ -9,7 +9,9 @@
   window.fetch = function (input, init) {
     try {
       var url = typeof input === 'string' ? input : (input && input.url) || '';
-      var isApi = url.indexOf('/api/') === 0 || url.indexOf(location.origin + '/api/') === 0;
+      var API_HOST = 'https://shater-app-5ss.pages.dev';
+      var isApi = url.indexOf('/api/') === 0 || url.indexOf(location.origin + '/api/') === 0 ||
+                  url.indexOf(API_HOST + '/api/') === 0;
       var token = localStorage.getItem(KEY);
       if (isApi && token) {
         init = init || {};

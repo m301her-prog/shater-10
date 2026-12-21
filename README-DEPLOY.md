@@ -6,10 +6,10 @@
 
 | الملف | إيه ده |
 | --- | --- |
-| `public/login.js` | بوابة تسجيل الدخول بجوجل. بتحط توكن جوجل في الهيدر `x-shater-credential` على كل طلب `/api` |
-| `public/_worker.js` | الباك اند كامل: `/api/v2/*` على نيون (schema لكل مستخدم) + كاش على Cloudflare KV + مسح مساحة «التجربة العامة» كل ٢٤ ساعة |
+| `web/login.js` | بوابة تسجيل الدخول بجوجل. بتحط توكن جوجل في الهيدر `x-shater-credential` على كل طلب `/api` |
+| `web/_worker.js` | الباك اند كامل: `/api/v2/*` على نيون (schema لكل مستخدم) + كاش على Cloudflare KV + مسح مساحة «التجربة العامة» كل ٢٤ ساعة |
 | `neon/user-schema.sql` | سكيما المستخدم: ١٠ جداول + ٨ ترجرز + view `invoice_balances` |
-| `index.html` | نفس شاشة الدخول (زر جوجل + زر «تجربة عامة») قبل تحميل التطبيق |
+| `web/index.html` | نفس شاشة الدخول (زر جوجل + زر «تجربة عامة») قبل تحميل التطبيق |
 | `.github/workflows/main.yml` | بناء وتوقيع APK و AAB من الأسرار (بدل المفتاح العشوائي اللي كان بيتولد كل مرة) |
 
 ## 2) إعداد Cloudflare Pages
@@ -20,7 +20,7 @@
   - `SHATER_KV` (KV Namespace): اسمه `shater-cache`.
   - `DEFAULT_SCHEMA` = `u_main` (مساحة «التجربة العامة»).
   - `GOOGLE_CLIENT_IDS` = معرّفات OAuth الثلاثة مفصولة بفاصلة.
-- طريقة النشر: `npm run build` ثم رفع محتوى `dist/` (لازم يكون فيه `_worker.js` و `login.js`).
+- طريقة النشر: محتوى مجلد `web/` هو التطبيق المنشور بالحرف (index.html + login.js + assets + privacy + _worker.js). ارفع `web/` كما هو على Pages، والـworkflow بياخد نفس المجلد ويبني منه الأندرويد (`web` → `dist` → `cap sync`).
 
 ## 3) جوجل
 
@@ -51,7 +51,11 @@
 - المساحة `u_main` هي «التجربة العامة» (مشتركة لكل اللي بيدخل من غير حساب) وبتتمسح تلقائيًا كل ٢٤ ساعة (أول طلب `/api` بعد ما الـ٢٤ ساعة تخلص).
 - السكيما بتتطبق من `neon/user-schema.sql` (استبدل `:schema` باسم السكيما).
 
-## 6) ملاحظات
+## 6) الإصدارات
 
-- رقم إصدار الـAPK بيتحدد من `android/app/build.gradle` بعد `npx cap add android`؛ لو محتاج ترفعه، عدّله في خطوة الـworkflow.
+- رقم الإصدار اللي بيطلع من الـworkflow متحكم فيه من `env` في أول الملف: `APP_VERSION_CODE` و `APP_VERSION_NAME` (دلوقتي 5 و 1.2.4).
+- زوّد `APP_VERSION_CODE` كل مرة تنشر بيلد جديد، وإلا أندرويد هيرفض التحديث فوق نسخة أعلى.
+
+## 7) ملاحظات
+
 - جوجل بيمنع تسجيل الدخول بـOAuth جوه WebView، فزر جوجل جوه تطبيق أندرويد ممكن يترفض (`disallowed_useragent`)؛ الحل تسجيل دخول أصلي عن طريق Capacitor plugin لو الكود موجود.
