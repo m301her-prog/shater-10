@@ -7,8 +7,8 @@ on:
       - main
 
 env:
-  APP_VERSION_CODE: '7'
-  APP_VERSION_NAME: '1.2.6'
+  APP_VERSION_CODE: '8'
+  APP_VERSION_NAME: '1.2.7'
 
 jobs:
   build:
@@ -48,9 +48,10 @@ jobs:
           if [ ! -d android ]; then npx cap add android; fi
           npx cap sync android
           STRINGS="android/app/src/main/res/values/strings.xml"
+          RES_DIR="android/app/src/main/res"
           GRADLE="android/app/build.gradle"
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          sed -i 's|<string name="app_name">.*</string>|<string name="app_name">شاطر</string>|' "$STRINGS"
+          sed -i 's|<string name="app_name">.*</string>|<string name="app_name">M L</string>|' "$STRINGS"
           sed -i 's|namespace ".*"|namespace "com.shater.app"|' "$GRADLE"
           sed -i 's|applicationId ".*"|applicationId "com.shater.app"|' "$GRADLE"
           grep -q 'android.permission.INTERNET' "$MANIFEST" || sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET" />' "$MANIFEST"
@@ -62,6 +63,9 @@ jobs:
             sed -i 's|</resources>|    <string name="server_client_id">373408708961-9im17vbiea0m257r34ern8623uibl1k4.apps.googleusercontent.com</string>\n</resources>|' "$STRINGS"
           fi
           grep -n 'server_client_id' "$STRINGS"
+          # launcher icon: ship the app's own icon (indigo + receipt) instead of the Capacitor default
+          cp -r android-assets/res/. "$RES_DIR/"
+          find "$RES_DIR" -name 'ic_launcher*' | sort | head -20
 
       - name: 7. Restore signing key from secrets
         env:
