@@ -404,17 +404,20 @@ async function createInvoice(q, kind, b) {
     const price = kind === 'purchase'
       ? (Number(it.unit_cost_cents) || Number(it.unit_price_cents) || 0)
       : (Number(it.unit_price_cents) || 0);
-    let cost = 0;
-    if (kind === 'purchase') {
-      cost = Number(it.unit_cost_cents) || price;
-    } else if (it.variant_id) {
-      // a sale's cost is the item's stock cost, never the price the seller typed
-      const v = await q('SELECT cost_price_cents FROM variants WHERE id = $1', [it.variant_id]);
-      cost = v.length ? Number(v[0].cost_price_cents) || 0 : 0;
+    let cost = Number(it.unit_cost_cents) || 0;
+    let pname = it.product_name || null;
+    if (it.variant_id) {
+      const v = await q('SELECT name, cost_price_cents FROM variants WHERE id = $1', [it.variant_id]);
+      if (v.length) {
+        if (!pname) pname = v[0].name;
+        // a sale's cost is the item's stock cost, never the price the seller typed
+        if (kind === 'sale') cost = Number(v[0].cost_price_cents) || 0;
+      }
     }
+    if (!cost) cost = kind === 'purchase' ? price : 0;
     await q(`INSERT INTO invoice_items (invoice_id, kind, variant_id, product_name, qty, unit_price_cents, unit_cost_cents)
              VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [id, kind, it.variant_id || null, it.product_name || null, Number(it.qty) || 0, price, cost]);
+      [id, kind, it.variant_id || null, pname, Number(it.qty) || 0, price, cost]);
   }
   const paid = Number(b.paid_cents) || 0;
   if (paid > 0) {
