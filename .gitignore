@@ -21,3 +21,12 @@ dist-ssr
 *.sln
 *.sw?
 .env
+
+# build outputs / local bundles
+dist
+deploy*/
+*.zip
+*.apk
+*.aab
+*.jks
+*.keystore

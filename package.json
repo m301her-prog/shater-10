@@ -23,6 +23,7 @@
     "@capacitor/preferences": "^6.0.0",
     "@capacitor/push-notifications": "^6.0.0",
     "@capacitor/share": "^6.0.0",
+    "@codetrix-studio/capacitor-google-auth": "^3.3.6",
     "@neondatabase/serverless": "^1.1.0",
     "@supabase/supabase-js": "^2.43.4",
     "@vercel/blob": "^0.23.4",

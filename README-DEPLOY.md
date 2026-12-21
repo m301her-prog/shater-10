@@ -6,8 +6,8 @@
 
 | الملف | إيه ده |
 | --- | --- |
-| `src/` | الواجهة (React + Vite): بوابة الدخول، الرئيسية، لوحة التحكم، المبيعات، المشتريات، المخزن، المصانع، العملاء، الخزنة، الدفعات، المصاريف، الكاش فلو، عرض الفاتورة |
-| `src/lib/api.js` | عميل الـAPI: بيبعت توكن جوجل في الهيدر `x-shater-credential`، وبيوجّه الطلبات لمضيف الموقع لو التطبيق شغال أصلي (Capacitor) |
+| `web/` | التطبيق نفسه (الواجهة الأصلية بالحرف): index.html + assets + privacy + login.js + `_worker.js`. ده اللي بيتنشر على Pages وبيتبني منه الأندرويد |
+| `web/login.js` | بوابة الدخول: على الويب بتستخدم Google Identity Services، وجوه تطبيق أندرويد بتستخدم Google Sign-In أصلي عن طريق بلاجن Capacitor. في الحالتين التوكن بيتبعت في الهيدر `x-shater-credential` |
 | `public/_worker.js` | الباك اند كامل: `/api/v2/*` على نيون (schema لكل مستخدم) + كاش على Cloudflare KV + مسح مساحة «التجربة العامة» كل ٢٤ ساعة |
 | `neon/user-schema.sql` | سكيما المستخدم: ١٠ جداول + ٨ ترجرز + view `invoice_balances` |
 | `.github/workflows/main.yml` | بناء وتوقيع APK و AAB من الأسرار (بدل المفتاح العشوائي اللي كان بيتولد كل مرة) |
@@ -20,7 +20,7 @@
   - `SHATER_KV` (KV Namespace): اسمه `shater-cache`.
   - `DEFAULT_SCHEMA` = `u_main` (مساحة «التجربة العامة»).
   - `GOOGLE_CLIENT_IDS` = معرّفات OAuth الثلاثة مفصولة بفاصلة.
-- طريقة النشر: `npm run build` بيطلّع `dist/` (فيه index.html + assets + `_worker.js` من `public/`). ارفع محتوى `dist/` على Pages، والـworkflow بيعمل نفس الخطوة قبل ما يبني الأندرويد.
+- طريقة النشر: ارفع محتوى `web/` كما هو على Pages. الـworkflow بياخد نفس المجلد ويحطه في `dist/` قبل `cap sync` وبناء الأندرويد.
 
 ## 3) جوجل
 
@@ -53,9 +53,10 @@
 
 ## 6) الإصدارات
 
-- رقم الإصدار اللي بيطلع من الـworkflow متحكم فيه من `env` في أول الملف: `APP_VERSION_CODE` و `APP_VERSION_NAME` (دلوقتي 6 و 1.2.5).
+- رقم الإصدار اللي بيطلع من الـworkflow متحكم فيه من `env` في أول الملف: `APP_VERSION_CODE` و `APP_VERSION_NAME` (دلوقتي 7 و 1.2.6).
 - زوّد `APP_VERSION_CODE` كل مرة تنشر بيلد جديد، وإلا أندرويد هيرفض التحديث فوق نسخة أعلى.
 
 ## 7) ملاحظات
 
-- جوجل بيمنع تسجيل الدخول بـOAuth جوه WebView، فزر جوجل جوه تطبيق أندرويد ممكن يترفض (`disallowed_useragent`)؛ الحل تسجيل دخول أصلي عن طريق Capacitor plugin لو الكود موجود.
+- تسجيل الدخول جوه تطبيق أندرويد أصلي (مش WebView) عن طريق `@codetrix-studio/capacitor-google-auth`. البلاجن بيقرا `R.string.server_client_id`، والـworkflow بيحقن القيمة دي في `strings.xml` — مش محتاج Firebase ولا `google-services.json`.
+- معرّف عميل أندرويد المسجّل في جوجل مربوط بحزمة `com.shater.app` وبصمة SHA-1 بتاعة مفتاح النشر، فلازم أي بناء يفضل بنفس المفتاح.

@@ -7,8 +7,8 @@ on:
       - main
 
 env:
-  APP_VERSION_CODE: '6'
-  APP_VERSION_NAME: '1.2.5'
+  APP_VERSION_CODE: '7'
+  APP_VERSION_NAME: '1.2.6'
 
 jobs:
   build:
@@ -35,11 +35,13 @@ jobs:
           rm -f package-lock.json
           npm install --legacy-peer-deps
 
-      - name: 5. Build web app from source (vite)
+      - name: 5. Stage the app's web assets (web/)
         run: |
-          npm run build
+          rm -rf dist
+          cp -r web dist
           test -f dist/index.html
           test -f dist/_worker.js
+          test -f dist/login.js
 
       - name: 6. Prepare Android project
         run: |
@@ -55,6 +57,11 @@ jobs:
           sed -i "s/versionCode [0-9]\+/versionCode $APP_VERSION_CODE/" "$GRADLE"
           sed -i "s/versionName \"[^\"]*\"/versionName \"$APP_VERSION_NAME\"/" "$GRADLE"
           grep -E 'versionCode|versionName' "$GRADLE" | head -4
+          # native Google Sign-In: the plugin reads R.string.server_client_id (no Firebase/google-services needed)
+          if ! grep -q 'server_client_id' "$STRINGS"; then
+            sed -i 's|</resources>|    <string name="server_client_id">373408708961-9im17vbiea0m257r34ern8623uibl1k4.apps.googleusercontent.com</string>\n</resources>|' "$STRINGS"
+          fi
+          grep -n 'server_client_id' "$STRINGS"
 
       - name: 7. Restore signing key from secrets
         env:
