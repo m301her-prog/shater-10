@@ -371,7 +371,14 @@ const addAdjustment = async (q, b) => {
   return { ok: true, quantity: rows[0] ? rows[0].quantity : qty };
 };
 
-const partyList = (q, table) => q(`SELECT id, name, phone, address, notes, opening_balance_cents, created_at, updated_at FROM ${table} ORDER BY name`);
+const partyList = (q, table) => {
+  const col = table === 'customers' ? 'customer_id' : 'factory_id';
+  return q(`SELECT p.id, p.name, p.phone, p.address, p.notes, p.opening_balance_cents, p.created_at, p.updated_at,
+      (COALESCE(p.opening_balance_cents,0) + COALESCE((
+        SELECT sum(i.total_cents - COALESCE((SELECT sum(pay.amount_cents) FROM payments pay WHERE pay.invoice_id = i.id),0))
+        FROM invoices i WHERE i.${col} = p.id),0))::bigint AS balance_cents
+    FROM ${table} p ORDER BY p.name`);
+};
 
 const createParty = async (q, table, b, key) => {
   const rows = await q(`INSERT INTO ${table} (name, phone, address, notes, opening_balance_cents)
@@ -386,7 +393,20 @@ async function invoiceWithItems(q, id) {
   if (!inv.length) return null;
   const items = await q(`SELECT id, invoice_id, variant_id, product_name, qty::float8 AS qty, unit_price_cents, unit_cost_cents, line_total_cents
                            FROM invoice_items WHERE invoice_id = $1 ORDER BY id`, [id]);
-  return { ...inv[0], items };
+  const row = inv[0];
+  const remaining = Number(row.total_cents) - Number(row.paid_cents);
+  const partyId = row.kind === 'purchase' ? row.factory_id : row.customer_id;
+  const col = row.kind === 'purchase' ? 'factory_id' : 'customer_id';
+  let partyBalance = 0;
+  if (partyId) {
+    const b = await q(`SELECT COALESCE(sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id = i.id),0)),0)::bigint AS v
+                         FROM invoices i WHERE i.${col} = $1`, [partyId]);
+    partyBalance = Number(b[0].v);
+  }
+  return { ...row, items, remaining_cents: remaining,
+           party_balance_cents: partyBalance,
+           previous_balance_cents: partyBalance - remaining,
+           balance_after_cents: partyBalance };
 }
 
 async function createInvoice(q, kind, b) {
