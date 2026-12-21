@@ -634,6 +634,14 @@ export default {
       try { await guestResetIfDue(env); } catch (e) {}
       return handleApi(request, env);
     }
+    // Android packages must download as files, not render as text in the browser
+    if (/\.apk$/i.test(url.pathname)) {
+      const res = await env.ASSETS.fetch(request);
+      const headers = new Headers(res.headers);
+      headers.set('content-type', 'application/vnd.android.package-archive');
+      headers.set('content-disposition', 'attachment; filename="' + url.pathname.split('/').pop() + '"');
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+    }
     return env.ASSETS.fetch(request);
   }
 };
