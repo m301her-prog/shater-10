@@ -125,7 +125,12 @@ BEGIN NEW.updated_at := now(); RETURN NEW; END $$;
 -- @@
 CREATE OR REPLACE FUNCTION sh_item_before() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  NEW.line_total_cents := round(NEW.qty * COALESCE(NULLIF(NEW.unit_price_cents,0), NEW.unit_cost_cents))::bigint;
+  -- the line total is qty x the price on the line; a zero price stays zero (a free line)
+  -- unless it is a purchase line with no price, where the cost is the price
+  NEW.line_total_cents := round(NEW.qty * CASE
+      WHEN COALESCE(NEW.unit_price_cents,0) <> 0 THEN NEW.unit_price_cents
+      WHEN COALESCE(NEW.kind,'') = 'purchase' THEN COALESCE(NEW.unit_cost_cents,0)
+      ELSE 0 END)::bigint;
   RETURN NEW;
 END $$;
 -- @@
@@ -259,6 +264,18 @@ async function schemaNameFor(sub) {
   return 'u_' + [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
 }
 
+// one-time fixes applied to schemas that were created before the fix
+const MIGRATIONS = {
+  'item-before-v2': `CREATE OR REPLACE FUNCTION sh_item_before() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.line_total_cents := round(NEW.qty * CASE
+      WHEN COALESCE(NEW.unit_price_cents,0) <> 0 THEN NEW.unit_price_cents
+      WHEN COALESCE(NEW.kind,'') = 'purchase' THEN COALESCE(NEW.unit_cost_cents,0)
+      ELSE 0 END)::bigint;
+  RETURN NEW;
+END $$;`
+};
+
 async function ensureSchema(env, schema) {
   const admin = (t, p) => rawSql(env.DB_URL, t, p);
   const rows = await admin('SELECT to_regclass($1) IS NOT NULL AS ok', [schema + '.factories']);
@@ -268,6 +285,14 @@ async function ensureSchema(env, schema) {
       if (/^SET search_path/i.test(stmt)) continue;
       await admin(qualify(stmt, schema));
     }
+  }
+  for (const [key, ddl] of Object.entries(MIGRATIONS)) {
+    const flag = 'mig:' + key + ':' + schema;
+    if (await env.SHATER_KV.get(flag)) continue;
+    try {
+      await admin(qualify(ddl, schema));
+      await env.SHATER_KV.put(flag, '1');
+    } catch (e) { /* retried on the next request */ }
   }
 }
 
