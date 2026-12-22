@@ -362,11 +362,25 @@ const createVariant = async (q, b) => {
   return { variant: { ...rows[0], quantity: 0 } };
 };
 
+// moving average: keep the variant's cost price equal to the real cost of the stock on hand
+async function avgCostAfterInbound(q, variantId, qtyIn, unitCost) {
+  const qty = Number(qtyIn) || 0, cost = Number(unitCost) || 0;
+  if (!variantId || qty <= 0 || cost <= 0) return;
+  const st = await q(`SELECT COALESCE(s.qty,0)::float8 AS qty, v.cost_price_cents::bigint AS cost
+                        FROM variants v LEFT JOIN variant_stock s ON s.variant_id = v.id WHERE v.id = $1`, [variantId]);
+  if (!st.length) return;
+  const qtyNow = Number(st[0].qty), qtyBefore = qtyNow - qty, oldCost = Number(st[0].cost) || 0;
+  const newCost = (qtyBefore > 0 && qtyNow > 0) ? Math.round((qtyBefore * oldCost + qty * cost) / qtyNow) : Math.round(cost);
+  if (newCost > 0 && newCost !== oldCost) await q('UPDATE variants SET cost_price_cents = $2 WHERE id = $1', [variantId, newCost]);
+}
+
 const addAdjustment = async (q, b) => {
   const qty = Number(b.qty) || 0;
   if (!b.variant_id || !qty) throw new Error('variant_id و qty مطلوبين');
+  const unitCost = Number(b.unit_cost_cents) || 0;
   await q(`INSERT INTO stock_moves (variant_id, qty_delta, unit_cost_cents, ref_type, note)
-           VALUES ($1,$2,$3,'adjustment',$4)`, [b.variant_id, qty, Number(b.unit_cost_cents) || 0, b.note || null]);
+           VALUES ($1,$2,$3,'adjustment',$4)`, [b.variant_id, qty, unitCost, b.note || null]);
+  if (qty > 0) await avgCostAfterInbound(q, b.variant_id, qty, unitCost);
   const rows = await q('SELECT COALESCE(qty,0)::float8 AS quantity FROM variant_stock WHERE variant_id = $1', [b.variant_id]);
   return { ok: true, quantity: rows[0] ? rows[0].quantity : qty };
 };
@@ -413,13 +427,17 @@ async function invoiceWithItems(q, id) {
 async function createInvoice(q, kind, b) {
   const items = Array.isArray(b.items) ? b.items : [];
   if (!items.length) throw new Error('الفاتورة من غير أصناف');
-  const n = await q('SELECT count(*)::int AS n FROM invoices WHERE kind = $1', [kind]);
-  const number = (kind === 'purchase' ? 'P-' : 'S-') + String(n[0].n + 1).padStart(4, '0');
-  const inv = await q(`INSERT INTO invoices (kind, invoice_number, factory_id, customer_id, discount_cents, tax_cents, method, notes)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+  const when = b.issued_at ? new Date(b.issued_at) : new Date();
+  const issuedAt = isNaN(when.getTime()) ? new Date().toISOString() : when.toISOString();
+  // numbering follows the highest number ever used, so deleting an invoice never reuses a number
+  const n = await q(`SELECT COALESCE(max(NULLIF(regexp_replace(COALESCE(invoice_number,''),'[^0-9]','','g'),'')::bigint),0)::bigint AS n
+                       FROM invoices WHERE kind = $1`, [kind]);
+  const number = (kind === 'purchase' ? 'P-' : 'S-') + String(Number(n[0].n) + 1).padStart(4, '0');
+  const inv = await q(`INSERT INTO invoices (kind, invoice_number, factory_id, customer_id, discount_cents, tax_cents, method, notes, issued_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
     [kind, number, kind === 'purchase' ? (b.factory_id || null) : null,
      kind === 'sale' ? (b.customer_id || null) : null,
-     Number(b.discount_cents) || 0, Number(b.tax_cents) || 0, b.method || 'cash', b.notes || b.note || null]);
+     Number(b.discount_cents) || 0, Number(b.tax_cents) || 0, b.method || 'cash', b.notes || b.note || null, issuedAt]);
   const id = inv[0].id;
   for (const it of items) {
     const price = kind === 'purchase'
@@ -439,11 +457,13 @@ async function createInvoice(q, kind, b) {
     await q(`INSERT INTO invoice_items (invoice_id, kind, variant_id, product_name, qty, unit_price_cents, unit_cost_cents)
              VALUES ($1,$2,$3,$4,$5,$6,$7)`,
       [id, kind, it.variant_id || null, pname, Number(it.qty) || 0, price, cost]);
+    // a purchase fixes the real cost of the goods: blend it into the item's average cost
+    if (kind === 'purchase' && it.variant_id) await avgCostAfterInbound(q, it.variant_id, Number(it.qty) || 0, cost);
   }
   const paid = Number(b.paid_cents) || 0;
   if (paid > 0) {
-    await q(`INSERT INTO payments (invoice_id, direction, amount_cents, method, note)
-             VALUES ($1,$2,$3,$4,'دفعة مع الفاتورة')`, [id, kind === 'sale' ? 'in' : 'out', paid, b.method || 'cash']);
+    await q(`INSERT INTO payments (invoice_id, direction, amount_cents, method, note, paid_at)
+             VALUES ($1,$2,$3,$4,'دفعة مع الفاتورة',$5)`, [id, kind === 'sale' ? 'in' : 'out', paid, b.method || 'cash', issuedAt]);
   }
   return { invoice: await invoiceWithItems(q, id) };
 }
@@ -459,7 +479,9 @@ async function treasury(q) {
       COALESCE(sum(CASE WHEN kind='purchase' THEN total_cents END),0)::bigint AS purchases_cents,
       (SELECT COALESCE(sum(amount_cents),0) FROM payments)::bigint AS paid_cents,
       (SELECT COALESCE(sum(i2.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i2.id),0)),0) FROM invoices i2)::bigint AS remaining_cents,
-      (SELECT COALESCE(sum(amount_cents),0) FROM expenses)::bigint AS expenses_cents
+      (SELECT COALESCE(sum(amount_cents),0) FROM expenses)::bigint AS expenses_cents,
+      (SELECT COALESCE(sum(CASE WHEN direction='in' THEN amount_cents ELSE 0 END),0) FROM payments)::bigint AS pay_in_cents,
+      (SELECT COALESCE(sum(CASE WHEN direction='out' THEN amount_cents ELSE 0 END),0) FROM payments)::bigint AS pay_out_cents
     FROM invoices`);
   const moves = await q(`SELECT 'payment' AS src, p.id, p.invoice_id, COALESCE(i.invoice_number,'') AS doc,
       COALESCE(i.kind,'') AS doc_kind, p.direction, p.amount_cents, p.method, COALESCE(p.note,'') AS note, p.paid_at AS at
@@ -470,8 +492,8 @@ async function treasury(q) {
       FROM expenses e
     ORDER BY at DESC, id DESC LIMIT 500`);
   const tot = t[0];
-  const inC = moves.filter(m => m.direction === 'in').reduce((a, m) => a + Number(m.amount_cents), 0);
-  const outC = moves.filter(m => m.direction === 'out').reduce((a, m) => a + Number(m.amount_cents), 0);
+  const inC = Number(tot.pay_in_cents) || 0;
+  const outC = (Number(tot.pay_out_cents) || 0) + (Number(tot.expenses_cents) || 0);
   return { rows, movements: moves, totals: { ...tot, cash_in_cents: inC, cash_out_cents: outC, net_cents: inC - outC } };
 }
 
@@ -484,8 +506,8 @@ function periodStart(period) {
   return null;
 }
 
-async function dashboard(q, period) {
-  const from = periodStart(period);
+async function dashboard(q, period, fromParam) {
+  const from = fromParam || periodStart(period);
   const inv = from
     ? await q(`SELECT COALESCE(sum(CASE WHEN kind='sale' THEN total_cents END),0)::bigint AS sales_cents,
         count(*) FILTER (WHERE kind='sale')::int AS sales_count,
@@ -509,7 +531,8 @@ async function dashboard(q, period) {
         COALESCE(sum(CASE WHEN direction='out' THEN amount_cents END),0)::bigint AS cash_out_cents FROM payments WHERE paid_at >= $1`, [from])
     : await q(`SELECT COALESCE(sum(CASE WHEN direction='in' THEN amount_cents END),0)::bigint AS cash_in_cents,
         COALESCE(sum(CASE WHEN direction='out' THEN amount_cents END),0)::bigint AS cash_out_cents FROM payments`);
-  const invVal = await q(`SELECT COALESCE(sum(s.qty*v.cost_price_cents),0)::bigint AS inventory_cents, count(*)::int AS inventory_items
+  const invVal = await q(`SELECT COALESCE(sum(s.qty*v.cost_price_cents),0)::bigint AS inventory_cents,
+      count(*) FILTER (WHERE s.qty > 0)::int AS inventory_items
       FROM variant_stock s JOIN variants v ON v.id=s.variant_id`);
   const debt = await q(`SELECT c.id, c.name, (COALESCE(c.opening_balance_cents,0) +
       COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.customer_id=c.id),0))::bigint AS balance_cents
@@ -517,19 +540,30 @@ async function dashboard(q, period) {
   const cred = await q(`SELECT f.id, f.name, (COALESCE(f.opening_balance_cents,0) +
       COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.factory_id=f.id),0))::bigint AS balance_cents
       FROM factories f ORDER BY balance_cents DESC LIMIT 10`);
+  // totals over every party, not just the ten shown on the dashboard
+  const recvAll = await q(`SELECT COALESCE(sum(COALESCE(c.opening_balance_cents,0) +
+      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.customer_id=c.id),0)),0)::bigint AS v
+      FROM customers c`);
+  const paybAll = await q(`SELECT COALESCE(sum(COALESCE(f.opening_balance_cents,0) +
+      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.factory_id=f.id),0)),0)::bigint AS v
+      FROM factories f`);
   const d = inv[0];
-  const cashIn = Number(pay[0].cash_in_cents), cashOut = Number(pay[0].cash_out_cents);
-  const recv = debt.reduce((a, x) => a + Number(x.balance_cents), 0);
-  const payb = cred.reduce((a, x) => a + Number(x.balance_cents), 0);
+  const cashIn = Number(pay[0].cash_in_cents), cashOut = Number(pay[0].cash_out_cents), expC = Number(exp[0].expenses_cents);
+  // cash on hand is what came in, minus what went out, minus what was spent
+  const cashBalance = cashIn - cashOut - expC;
+  const recv = Number(recvAll[0].v);
+  const payb = Number(paybAll[0].v);
+  const invC = Number(invVal[0].inventory_cents);
   return {
     period,
     sales_cents: d.sales_cents, sales_count: d.sales_count,
     purchases_cents: d.purchases_cents, purchases_count: d.purchases_count,
     cogs_cents: cogs[0].cogs_cents, expenses_cents: exp[0].expenses_cents,
-    profit_cents: Number(d.sales_cents) - Number(cogs[0].cogs_cents) - Number(exp[0].expenses_cents),
+    profit_cents: Number(d.sales_cents) - Number(cogs[0].cogs_cents) - expC,
     receivables_cents: recv, payables_cents: payb,
-    net_position_cents: Number(invVal[0].inventory_cents) + recv - payb,
-    cash_in_cents: cashIn, cash_out_cents: cashOut, cash_net_cents: cashIn - cashOut, cash_balance_cents: cashIn - cashOut,
+    net_position_cents: cashBalance + invC + recv - payb,
+    cash_in_cents: cashIn, cash_out_cents: cashOut, cash_expenses_cents: expC,
+    cash_net_cents: cashBalance, cash_balance_cents: cashBalance,
     inventory_cents: invVal[0].inventory_cents, inventory_items: invVal[0].inventory_items,
     debtors: debt, creditors: cred
   };
@@ -656,7 +690,7 @@ async function handleApi(request, env) {
           FROM expenses e
         ORDER BY at DESC, id DESC LIMIT 500`);
     }
-    else if (a === 'dashboard' && method === 'GET') result = await dashboard(q, url.searchParams.get('period') || 'all');
+    else if (a === 'dashboard' && method === 'GET') result = await dashboard(q, url.searchParams.get('period') || 'all', url.searchParams.get('from'));
     else if (a === 'cashflow' && method === 'GET') result = await cashflow(q, url.searchParams.get('from'));
     else if (a === 'balance' && method === 'GET') result = await balance(q);
     else if (a === 'purchases' && method === 'POST') result = await createInvoice(q, 'purchase', await request.json());
