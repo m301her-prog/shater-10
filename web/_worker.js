@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS factories (
   id bigserial PRIMARY KEY,
   name text NOT NULL,
   phone text,
+  whatsapp text,
   address text,
   notes text,
   opening_balance_cents bigint NOT NULL DEFAULT 0,
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS customers (
   id bigserial PRIMARY KEY,
   name text NOT NULL,
   phone text,
+  whatsapp text,
   address text,
   notes text,
   opening_balance_cents bigint NOT NULL DEFAULT 0,
@@ -75,6 +77,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   total_cents bigint NOT NULL DEFAULT 0,
   method text NOT NULL DEFAULT 'cash',
   notes text,
+  voided_at timestamptz,
   issued_at timestamptz NOT NULL DEFAULT now(),
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
@@ -95,6 +98,11 @@ CREATE TABLE IF NOT EXISTS invoice_items (
 );
 -- @@
 CREATE INDEX IF NOT EXISTS invoice_items_invoice_idx ON invoice_items (invoice_id);
+-- @@
+CREATE TABLE IF NOT EXISTS doc_counters (
+  kind text PRIMARY KEY,
+  next_no bigint NOT NULL DEFAULT 1
+);
 -- @@
 CREATE TABLE IF NOT EXISTS payments (
   id bigserial PRIMARY KEY,
@@ -243,7 +251,7 @@ async function rawSql(connStr, text, params = []) {
   return data.rows || [];
 }
 
-const TABLES = ['invoice_items','variant_stock','stock_moves','invoice_balances','sh_payment_guard','sh_item_before','sh_item_after','sh_stock_after','sh_touch','factories','customers','variants','invoices','payments','expenses'];
+const TABLES = ['invoice_items','variant_stock','stock_moves','invoice_balances','doc_counters','sh_payment_guard','sh_item_before','sh_item_after','sh_stock_after','sh_touch','factories','customers','variants','invoices','payments','expenses'];
 const TABLE_RE = new RegExp('\\b(?:' + TABLES.join('|') + ')\\b', 'g');
 const qualify = (text, schema) => text.replace(TABLE_RE, (m, off, all) => (all.slice(Math.max(0, off - 1), off) === '.' ? m : `"${schema}".${m}`));
 const sqlFor = (env, schema) => (text, params) => rawSql(env.DB_URL, qualify(text, schema), params);
@@ -266,6 +274,10 @@ async function schemaNameFor(sub) {
 
 // one-time fixes applied to schemas that were created before the fix
 const MIGRATIONS = {
+  'whatsapp-factories': 'ALTER TABLE factories ADD COLUMN IF NOT EXISTS whatsapp text',
+  'whatsapp-customers': 'ALTER TABLE customers ADD COLUMN IF NOT EXISTS whatsapp text',
+  'invoice-void': 'ALTER TABLE invoices ADD COLUMN IF NOT EXISTS voided_at timestamptz',
+  'doc-counters': 'CREATE TABLE IF NOT EXISTS doc_counters (kind text PRIMARY KEY, next_no bigint NOT NULL DEFAULT 1)',
   'item-before-v2': `CREATE OR REPLACE FUNCTION sh_item_before() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.line_total_cents := round(NEW.qty * CASE
@@ -415,14 +427,25 @@ const partyList = (q, table) => {
   return q(`SELECT p.id, p.name, p.phone, p.address, p.notes, p.opening_balance_cents, p.created_at, p.updated_at,
       (COALESCE(p.opening_balance_cents,0) + COALESCE((
         SELECT sum(i.total_cents - COALESCE((SELECT sum(pay.amount_cents) FROM payments pay WHERE pay.invoice_id = i.id),0))
-        FROM invoices i WHERE i.${col} = p.id),0))::bigint AS balance_cents
+        FROM invoices i WHERE i.${col} = p.id AND i.voided_at IS NULL),0))::bigint AS balance_cents
     FROM ${table} p ORDER BY p.name`);
 };
 
 const createParty = async (q, table, b, key) => {
-  const rows = await q(`INSERT INTO ${table} (name, phone, address, notes, opening_balance_cents)
-    VALUES ($1,$2,$3,$4,$5) RETURNING id, name, phone, address, notes, opening_balance_cents, created_at, updated_at`,
-    [b.name, b.phone || null, b.address || null, b.notes || null, Number(b.opening_balance_cents) || 0]);
+  const rows = await q(`INSERT INTO ${table} (name, phone, whatsapp, address, notes, opening_balance_cents)
+    VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, name, phone, whatsapp, address, notes, opening_balance_cents, created_at, updated_at`,
+    [b.name, b.phone || null, b.whatsapp || null, b.address || null, b.notes || null, Number(b.opening_balance_cents) || 0]);
+  return { [key]: rows[0] };
+};
+
+const updateParty = async (q, table, id, b, key) => {
+  const rows = await q(`UPDATE ${table} SET name = $2, phone = $3, whatsapp = $4, address = $5, notes = $6,
+      opening_balance_cents = COALESCE($7, opening_balance_cents), updated_at = now()
+    WHERE id = $1
+    RETURNING id, name, phone, whatsapp, address, notes, opening_balance_cents, created_at, updated_at`,
+    [id, b.name, b.phone || null, b.whatsapp || null, b.address || null, b.notes || null,
+     b.opening_balance_cents === undefined || b.opening_balance_cents === null ? null : Number(b.opening_balance_cents)]);
+  if (!rows.length) throw new Error('الطرف غير موجود');
   return { [key]: rows[0] };
 };
 
@@ -439,7 +462,7 @@ async function invoiceWithItems(q, id) {
   let partyBalance = 0;
   if (partyId) {
     const b = await q(`SELECT COALESCE(sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id = i.id),0)),0)::bigint AS v
-                         FROM invoices i WHERE i.${col} = $1`, [partyId]);
+                         FROM invoices i WHERE i.${col} = $1 AND i.voided_at IS NULL`, [partyId]);
     const ob = await q(`SELECT COALESCE(opening_balance_cents,0)::bigint AS v FROM ${row.kind === 'purchase' ? 'factories' : 'customers'} WHERE id = $1`, [partyId]);
     partyBalance = Number(b[0].v) + Number(ob.length ? ob[0].v : 0);
   }
@@ -454,10 +477,12 @@ async function createInvoice(q, kind, b) {
   if (!items.length) throw new Error('الفاتورة من غير أصناف');
   const when = b.issued_at ? new Date(b.issued_at) : new Date();
   const issuedAt = isNaN(when.getTime()) ? new Date().toISOString() : when.toISOString();
-  // numbering follows the highest number ever used, so deleting an invoice never reuses a number
-  const n = await q(`SELECT COALESCE(max(NULLIF(regexp_replace(COALESCE(invoice_number,''),'[^0-9]','','g'),'')::bigint),0)::bigint AS n
-                       FROM invoices WHERE kind = $1`, [kind]);
-  const number = (kind === 'purchase' ? 'P-' : 'S-') + String(Number(n[0].n) + 1).padStart(4, '0');
+  // a fixed counter per kind: a number is never reused, even after a void
+  await q(`INSERT INTO doc_counters (kind, next_no)
+           VALUES ($1, (SELECT COALESCE(max(NULLIF(regexp_replace(COALESCE(invoice_number,''),'[^0-9]','','g'),'')::bigint),0) + 1 FROM invoices WHERE kind = $1))
+           ON CONFLICT (kind) DO NOTHING`, [kind]);
+  const n = await q('UPDATE doc_counters SET next_no = next_no + 1 WHERE kind = $1 RETURNING next_no - 1 AS n', [kind]);
+  const number = (kind === 'purchase' ? 'P-' : 'S-') + String(Number(n[0].n)).padStart(4, '0');
   const inv = await q(`INSERT INTO invoices (kind, invoice_number, factory_id, customer_id, discount_cents, tax_cents, method, notes, issued_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
     [kind, number, kind === 'purchase' ? (b.factory_id || null) : null,
@@ -499,15 +524,16 @@ async function treasury(q) {
       (i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id = i.id),0))::bigint AS remaining_cents,
       COALESCE(f.name, c.name, '') AS party_name, i.issued_at AS created_at
     FROM invoices i LEFT JOIN factories f ON f.id = i.factory_id LEFT JOIN customers c ON c.id = i.customer_id
+    WHERE i.voided_at IS NULL
     ORDER BY i.issued_at DESC, i.id DESC LIMIT 500`);
   const t = await q(`SELECT COALESCE(sum(CASE WHEN kind='sale' THEN total_cents END),0)::bigint AS sales_cents,
       COALESCE(sum(CASE WHEN kind='purchase' THEN total_cents END),0)::bigint AS purchases_cents,
       (SELECT COALESCE(sum(amount_cents),0) FROM payments)::bigint AS paid_cents,
-      (SELECT COALESCE(sum(i2.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i2.id),0)),0) FROM invoices i2)::bigint AS remaining_cents,
+      (SELECT COALESCE(sum(i2.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i2.id),0)),0) FROM invoices i2 WHERE i2.voided_at IS NULL)::bigint AS remaining_cents,
       (SELECT COALESCE(sum(amount_cents),0) FROM expenses)::bigint AS expenses_cents,
       (SELECT COALESCE(sum(CASE WHEN direction='in' THEN amount_cents ELSE 0 END),0) FROM payments)::bigint AS pay_in_cents,
       (SELECT COALESCE(sum(CASE WHEN direction='out' THEN amount_cents ELSE 0 END),0) FROM payments)::bigint AS pay_out_cents
-    FROM invoices`);
+    FROM invoices WHERE voided_at IS NULL`);
   const moves = await q(`SELECT 'payment' AS src, p.id, p.invoice_id, COALESCE(i.invoice_number,'') AS doc,
       COALESCE(i.kind,'') AS doc_kind, p.direction, p.amount_cents, p.method, COALESCE(p.note,'') AS note, p.paid_at AS at
       FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id
@@ -538,16 +564,16 @@ async function dashboard(q, period, fromParam) {
         count(*) FILTER (WHERE kind='sale')::int AS sales_count,
         COALESCE(sum(CASE WHEN kind='purchase' THEN total_cents END),0)::bigint AS purchases_cents,
         count(*) FILTER (WHERE kind='purchase')::int AS purchases_count
-      FROM invoices WHERE issued_at >= $1`, [from])
+      FROM invoices WHERE issued_at >= $1 AND voided_at IS NULL`, [from])
     : await q(`SELECT COALESCE(sum(CASE WHEN kind='sale' THEN total_cents END),0)::bigint AS sales_cents,
         count(*) FILTER (WHERE kind='sale')::int AS sales_count,
         COALESCE(sum(CASE WHEN kind='purchase' THEN total_cents END),0)::bigint AS purchases_cents,
-        count(*) FILTER (WHERE kind='purchase')::int AS purchases_count FROM invoices`);
+        count(*) FILTER (WHERE kind='purchase')::int AS purchases_count FROM invoices WHERE voided_at IS NULL`);
   const cogs = from
     ? await q(`SELECT COALESCE(sum(ii.qty*ii.unit_cost_cents),0)::bigint AS cogs_cents FROM invoice_items ii
-        JOIN invoices i ON i.id=ii.invoice_id WHERE i.kind='sale' AND i.issued_at >= $1`, [from])
+        JOIN invoices i ON i.id=ii.invoice_id WHERE i.kind='sale' AND i.issued_at >= $1 AND i.voided_at IS NULL`, [from])
     : await q(`SELECT COALESCE(sum(ii.qty*ii.unit_cost_cents),0)::bigint AS cogs_cents FROM invoice_items ii
-        JOIN invoices i ON i.id=ii.invoice_id WHERE i.kind='sale'`);
+        JOIN invoices i ON i.id=ii.invoice_id WHERE i.kind='sale' AND i.voided_at IS NULL`);
   const exp = from
     ? await q('SELECT COALESCE(sum(amount_cents),0)::bigint AS expenses_cents FROM expenses WHERE spent_at >= $1', [from])
     : await q('SELECT COALESCE(sum(amount_cents),0)::bigint AS expenses_cents FROM expenses');
@@ -560,17 +586,17 @@ async function dashboard(q, period, fromParam) {
       count(*) FILTER (WHERE s.qty > 0)::int AS inventory_items
       FROM variant_stock s JOIN variants v ON v.id=s.variant_id`);
   const debt = await q(`SELECT c.id, c.name, (COALESCE(c.opening_balance_cents,0) +
-      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.customer_id=c.id),0))::bigint AS balance_cents
+      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.customer_id=c.id AND i.voided_at IS NULL),0))::bigint AS balance_cents
       FROM customers c ORDER BY balance_cents DESC LIMIT 10`);
   const cred = await q(`SELECT f.id, f.name, (COALESCE(f.opening_balance_cents,0) +
-      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.factory_id=f.id),0))::bigint AS balance_cents
+      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.factory_id=f.id AND i.voided_at IS NULL),0))::bigint AS balance_cents
       FROM factories f ORDER BY balance_cents DESC LIMIT 10`);
   // totals over every party, not just the ten shown on the dashboard
   const recvAll = await q(`SELECT COALESCE(sum(COALESCE(c.opening_balance_cents,0) +
-      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.customer_id=c.id),0)),0)::bigint AS v
+      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.customer_id=c.id AND i.voided_at IS NULL),0)),0)::bigint AS v
       FROM customers c`);
   const paybAll = await q(`SELECT COALESCE(sum(COALESCE(f.opening_balance_cents,0) +
-      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.factory_id=f.id),0)),0)::bigint AS v
+      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.factory_id=f.id AND i.voided_at IS NULL),0)),0)::bigint AS v
       FROM factories f`);
   const d = inv[0];
   const cashIn = Number(pay[0].cash_in_cents), cashOut = Number(pay[0].cash_out_cents), expC = Number(exp[0].expenses_cents);
@@ -639,9 +665,9 @@ async function balance(q) {
   const exp = await q('SELECT COALESCE(sum(amount_cents),0)::bigint AS v FROM expenses');
   const inv = await q('SELECT COALESCE(sum(s.qty*v.cost_price_cents),0)::bigint AS v FROM variant_stock s JOIN variants v ON v.id=s.variant_id');
   const debt = await q(`SELECT c.id, c.name, (COALESCE(c.opening_balance_cents,0) +
-      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.customer_id=c.id),0))::bigint AS balance_cents FROM customers c`);
+      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.customer_id=c.id AND i.voided_at IS NULL),0))::bigint AS balance_cents FROM customers c`);
   const cred = await q(`SELECT f.id, f.name, (COALESCE(f.opening_balance_cents,0) +
-      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.factory_id=f.id),0))::bigint AS balance_cents FROM factories f`);
+      COALESCE((SELECT sum(i.total_cents - COALESCE((SELECT sum(p.amount_cents) FROM payments p WHERE p.invoice_id=i.id),0)) FROM invoices i WHERE i.factory_id=f.id AND i.voided_at IS NULL),0))::bigint AS balance_cents FROM factories f`);
   const cashV = Number(cash[0].v);
   const recv = debt.reduce((a, x) => a + Number(x.balance_cents), 0);
   const payb = cred.reduce((a, x) => a + Number(x.balance_cents), 0);
@@ -652,6 +678,22 @@ async function balance(q) {
     equity_cents: cashV + Number(inv[0].v) + recv - payb,
     expenses_cents: exp[0].v, debtors: debt, creditors: cred
   };
+}
+
+async function voidInvoice(q, id) {
+  const rows = await q('SELECT id, voided_at FROM invoices WHERE id = $1', [id]);
+  if (!rows.length) throw new Error('الفاتورة غير موجودة');
+  if (rows[0].voided_at) return { ok: true, already: true };
+  const items = await q('SELECT variant_id, qty, unit_cost_cents, kind FROM invoice_items WHERE invoice_id = $1', [id]);
+  for (const it of items) {
+    if (!it.variant_id) continue;
+    await q(`INSERT INTO stock_moves (variant_id, qty_delta, unit_cost_cents, ref_type, ref_id, note)
+             VALUES ($1,$2,$3,$4,$5,'إلغاء فاتورة')`,
+      [it.variant_id, it.kind === 'purchase' ? -Number(it.qty) : Number(it.qty), Number(it.unit_cost_cents) || 0, it.kind, id]);
+  }
+  await q('DELETE FROM payments WHERE invoice_id = $1', [id]);
+  await q('UPDATE invoices SET voided_at = now() WHERE id = $1', [id]);
+  return { ok: true };
 }
 
 // ---------------------------------------------------------------- router
@@ -703,6 +745,8 @@ async function handleApi(request, env) {
     else if ((a === 'factories' || a === 'customers') && method === 'GET') result = await partyList(q, a);
     else if (a === 'factories' && method === 'POST') result = await createParty(q, 'factories', await request.json(), 'factory');
     else if (a === 'customers' && method === 'POST') result = await createParty(q, 'customers', await request.json(), 'customer');
+    else if (a === 'factories' && method === 'PUT') result = await updateParty(q, 'factories', b1, await request.json(), 'factory');
+    else if (a === 'customers' && method === 'PUT') result = await updateParty(q, 'customers', b1, await request.json(), 'customer');
     else if ((a === 'factories' || a === 'customers') && method === 'DELETE') { await q(`DELETE FROM ${a} WHERE id = $1`, [b1]); result = { ok: true }; }
     else if (a === 'treasury' && method === 'GET') result = await treasury(q);
     else if (a === 'cash-ledger' && method === 'GET') {
@@ -721,7 +765,8 @@ async function handleApi(request, env) {
     else if (a === 'purchases' && method === 'POST') result = await createInvoice(q, 'purchase', await request.json());
     else if (a === 'sales' && method === 'POST') result = await createInvoice(q, 'sale', await request.json());
     else if (a === 'invoices' && method === 'GET' && b1) result = { invoice: await invoiceWithItems(q, b2 || b1) };
-    else if (a === 'invoices' && method === 'DELETE') { await q('DELETE FROM invoices WHERE id = $1', [b1]); result = { ok: true }; }
+    else if (a === 'invoices' && method === 'DELETE') return err('الفواتير مابتتحذفش — استخدم «إلغاء الفاتورة»', 400);
+    else if (a === 'invoices' && method === 'POST' && b2 === 'void') result = await voidInvoice(q, b1);
     else if (a === 'payments' && method === 'GET') {
       const rows = await q(`SELECT p.id, p.direction, p.amount_cents, p.method, p.note, p.paid_at, p.invoice_id, i.invoice_number, i.kind,
           COALESCE(f.name,c.name,'') AS party_name
