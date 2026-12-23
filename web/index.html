@@ -18,7 +18,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800&family=Cairo:wght@400;600;700&display=swap" rel="stylesheet" />
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script src="/login.js"></script>
-    <script type="module" crossorigin src="/assets/index-MA1222e.js"></script>
+    <script type="module" crossorigin src="/assets/index-MA1222f.js"></script>
     <link rel="stylesheet" crossorigin href="/assets/index-pAuL1bOc.css">
     <style>
       #shater-gate{position:fixed;inset:0;z-index:99999;display:none;align-items:center;justify-content:center;
@@ -124,6 +124,48 @@
     var chromeLike = /Chrome\/|Chromium|Edg\//.test(uaAll) && !/OPR\/|Firefox/.test(uaAll);
     if (!isNative() && (/iPad|iPhone|iPod/.test(uaAll) || chromeLike) && !isStandalone()) showBtn();
     setTimeout(function () { if (deferred) showBtn(); }, 2500);
+  })();
+  </script>
+
+  <script>
+  (function () {
+    // خانة تاريخ الفاتورة في شاشتي البيع والشراء (الكود بيقراها بالـid وقت الحفظ)
+    function mk() {
+      var wrap = document.createElement('div');
+      wrap.id = 'ma-date-wrap';
+      wrap.style.marginTop = '10px';
+      var lab = document.createElement('span');
+      lab.className = 'text-xs text-slate-500 block mb-1';
+      lab.textContent = 'تاريخ الفاتورة';
+      var inp = document.createElement('input');
+      inp.type = 'date';
+      inp.id = 'ma-inv-date';
+      inp.className = 'input py-1 text-sm';
+      inp.value = new Date().toISOString().slice(0, 10);
+      wrap.appendChild(lab);
+      wrap.appendChild(inp);
+      return wrap;
+    }
+    function injectDate() {
+      if (document.getElementById('ma-inv-date')) return;
+      var path = location.pathname;
+      if (path.indexOf('/sales') < 0 && path.indexOf('/purchases') < 0) return;
+      var anchor = null;
+      var inputs = document.querySelectorAll('input');
+      for (var i = 0; i < inputs.length; i++) {
+        var ph = inputs[i].getAttribute('placeholder') || '';
+        if (ph.indexOf('ملاحظات') === 0) { anchor = inputs[i].parentElement; break; }
+      }
+      if (anchor && anchor.parentElement) { anchor.parentElement.appendChild(mk()); return; }
+      var form = document.querySelector('form');
+      if (form) { form.appendChild(mk()); return; }
+      var main = document.querySelector('main');
+      if (main) { main.insertBefore(mk(), main.firstChild); }
+    }
+    window.addEventListener('load', function () {
+      injectDate();
+      try { new MutationObserver(injectDate).observe(document.body, { childList: true, subtree: true }); } catch (e) {}
+    });
   })();
   </script>
 </body>
