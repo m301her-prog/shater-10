@@ -424,7 +424,7 @@ const addAdjustment = async (q, b) => {
 
 const partyList = (q, table) => {
   const col = table === 'customers' ? 'customer_id' : 'factory_id';
-  return q(`SELECT p.id, p.name, p.phone, p.address, p.notes, p.opening_balance_cents, p.created_at, p.updated_at,
+  return q(`SELECT p.id, p.name, p.phone, p.whatsapp, p.address, p.notes, p.opening_balance_cents, p.created_at, p.updated_at,
       (COALESCE(p.opening_balance_cents,0) + COALESCE((
         SELECT sum(i.total_cents - COALESCE((SELECT sum(pay.amount_cents) FROM payments pay WHERE pay.invoice_id = i.id),0))
         FROM invoices i WHERE i.${col} = p.id AND i.voided_at IS NULL),0))::bigint AS balance_cents
