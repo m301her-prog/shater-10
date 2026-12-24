@@ -855,8 +855,13 @@ async function handleApi(request, env) {
     else if (a === 'customers' && method === 'PUT') result = await updateParty(q, 'customers', b1, await request.json(), 'customer');
     else if ((a === 'factories' || a === 'customers') && method === 'DELETE') {
       const col = a === 'factories' ? 'factory_id' : 'customer_id';
-      const used = await q(`SELECT count(*)::int AS n FROM invoices WHERE ${col} = $1`, [b1]);
-      if (Number(used[0] && used[0].n) > 0) return err('عليه فواتير — مينفعش يتحذف. امسح فواتيره الأول أو سيبها.', 400);
+      const used = await q(`SELECT count(*) FILTER (WHERE voided_at IS NULL)::int AS live,
+                                   count(*)::int AS all_rows FROM invoices WHERE ${col} = $1`, [b1]);
+      const liveN = Number(used[0] && used[0].live) || 0;
+      const allN = Number(used[0] && used[0].all_rows) || 0;
+      if (allN > 0) return err(liveN > 0
+        ? 'عليه فواتير — مينفعش يتحذف. امسح فواتيره الأول أو سيبها.'
+        : 'عليه فواتير ملغية بس — امسح الفواتير الملغية الأول وبعدها يتحذف.', 400);
       await q(`DELETE FROM ${a} WHERE id = $1`, [b1]);
       result = { ok: true };
     }
