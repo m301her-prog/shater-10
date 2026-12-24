@@ -155,13 +155,15 @@ BEGIN
   v_kind := COALESCE(NEW.kind, OLD.kind);
   v_inv := COALESCE(NEW.invoice_id, OLD.invoice_id);
 
-  IF TG_OP IN ('INSERT','UPDATE') THEN
+  IF TG_OP IN ('INSERT','UPDATE') AND NEW.variant_id IS NOT NULL
+     AND EXISTS (SELECT 1 FROM variants WHERE id = NEW.variant_id) THEN
     INSERT INTO stock_moves(variant_id, qty_delta, unit_cost_cents, ref_type, ref_id)
     VALUES (NEW.variant_id,
             CASE WHEN v_kind = 'purchase' THEN NEW.qty ELSE -NEW.qty END,
             NEW.unit_cost_cents, v_kind, v_inv);
   END IF;
-  IF TG_OP IN ('UPDATE','DELETE') THEN
+  IF TG_OP IN ('UPDATE','DELETE') AND OLD.variant_id IS NOT NULL
+     AND EXISTS (SELECT 1 FROM variants WHERE id = OLD.variant_id) THEN
     INSERT INTO stock_moves(variant_id, qty_delta, unit_cost_cents, ref_type, ref_id)
     VALUES (OLD.variant_id,
             CASE WHEN v_kind = 'purchase' THEN -OLD.qty ELSE OLD.qty END,
@@ -286,6 +288,31 @@ const MIGRATIONS = {
   'invoice-void': 'ALTER TABLE invoices ADD COLUMN IF NOT EXISTS voided_at timestamptz',
   'doc-counters': 'CREATE TABLE IF NOT EXISTS doc_counters (kind text PRIMARY KEY, next_no bigint NOT NULL DEFAULT 1)',
   'invoice-proofs': `CREATE TABLE IF NOT EXISTS invoice_proofs (invoice_id bigint PRIMARY KEY REFERENCES invoices(id) ON DELETE CASCADE, mime text NOT NULL DEFAULT 'image/jpeg', data text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
+  'item-after-v3': `CREATE OR REPLACE FUNCTION sh_item_after() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE v_kind text; v_inv bigint;
+BEGIN
+  v_kind := COALESCE(NEW.kind, OLD.kind);
+  v_inv := COALESCE(NEW.invoice_id, OLD.invoice_id);
+  IF TG_OP IN ('INSERT','UPDATE') AND NEW.variant_id IS NOT NULL
+     AND EXISTS (SELECT 1 FROM variants WHERE id = NEW.variant_id) THEN
+    INSERT INTO stock_moves(variant_id, qty_delta, unit_cost_cents, ref_type, ref_id)
+    VALUES (NEW.variant_id, CASE WHEN v_kind = 'purchase' THEN NEW.qty ELSE -NEW.qty END,
+            NEW.unit_cost_cents, v_kind, v_inv);
+  END IF;
+  IF TG_OP IN ('UPDATE','DELETE') AND OLD.variant_id IS NOT NULL
+     AND EXISTS (SELECT 1 FROM variants WHERE id = OLD.variant_id) THEN
+    INSERT INTO stock_moves(variant_id, qty_delta, unit_cost_cents, ref_type, ref_id)
+    VALUES (OLD.variant_id, CASE WHEN v_kind = 'purchase' THEN -OLD.qty ELSE OLD.qty END,
+            OLD.unit_cost_cents, v_kind, v_inv);
+  END IF;
+  UPDATE invoices i SET
+    subtotal_cents = COALESCE((SELECT sum(line_total_cents) FROM invoice_items WHERE invoice_id = v_inv),0),
+    total_cents = GREATEST(0, COALESCE((SELECT sum(line_total_cents) FROM invoice_items WHERE invoice_id = v_inv),0)
+                             - i.discount_cents + i.tax_cents),
+    updated_at = now()
+  WHERE i.id = v_inv;
+  RETURN NULL;
+END $$;`,
   'item-before-v2': `CREATE OR REPLACE FUNCTION sh_item_before() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.line_total_cents := round(NEW.qty * CASE
