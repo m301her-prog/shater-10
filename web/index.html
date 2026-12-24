@@ -199,7 +199,7 @@
     out.style.cssText = 'display:inline-flex;position:fixed;left:16px;bottom:70px;z-index:9998;border:1px solid #e2e8f0;cursor:pointer;' +
       'background:#fff;color:#b91c1c;font-family:Tajawal,system-ui,sans-serif;font-weight:700;font-size:13px;' +
       'padding:10px 14px;border-radius:999px;box-shadow:0 6px 18px rgba(15,23,42,.12);align-items:center;gap:6px';
-    out.addEventListener('click', function () {
+    window.maLogout = function () {
       if (!window.confirm('تسجيل الخروج من التطبيق؟')) return;
       try {
         localStorage.removeItem('shater_sess');
@@ -212,7 +212,8 @@
       } catch (e) {}
       if (window.shaterSignOut) { window.shaterSignOut(); return; }
       location.reload();
-    });
+    };
+    out.addEventListener('click', function () { window.maLogout(); });
     window.addEventListener('load', function () {
       if (!document.getElementById('ma-logout')) document.body.appendChild(out);
     });
