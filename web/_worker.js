@@ -99,6 +99,13 @@ CREATE TABLE IF NOT EXISTS invoice_items (
 -- @@
 CREATE INDEX IF NOT EXISTS invoice_items_invoice_idx ON invoice_items (invoice_id);
 -- @@
+CREATE TABLE IF NOT EXISTS invoice_proofs (
+  invoice_id bigint PRIMARY KEY REFERENCES invoices(id) ON DELETE CASCADE,
+  mime text NOT NULL DEFAULT 'image/jpeg',
+  data text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+-- @@
 CREATE TABLE IF NOT EXISTS doc_counters (
   kind text PRIMARY KEY,
   next_no bigint NOT NULL DEFAULT 1
@@ -251,7 +258,7 @@ async function rawSql(connStr, text, params = []) {
   return data.rows || [];
 }
 
-const TABLES = ['invoice_items','variant_stock','stock_moves','invoice_balances','doc_counters','sh_payment_guard','sh_item_before','sh_item_after','sh_stock_after','sh_touch','factories','customers','variants','invoices','payments','expenses'];
+const TABLES = ['invoice_items','variant_stock','stock_moves','invoice_balances','doc_counters','invoice_proofs','sh_payment_guard','sh_item_before','sh_item_after','sh_stock_after','sh_touch','factories','customers','variants','invoices','payments','expenses'];
 const TABLE_RE = new RegExp('\\b(?:' + TABLES.join('|') + ')\\b', 'g');
 const qualify = (text, schema) => text.replace(TABLE_RE, (m, off, all) => (all.slice(Math.max(0, off - 1), off) === '.' ? m : `"${schema}".${m}`));
 const sqlFor = (env, schema) => (text, params) => rawSql(env.DB_URL, qualify(text, schema), params);
@@ -278,6 +285,7 @@ const MIGRATIONS = {
   'whatsapp-customers': 'ALTER TABLE customers ADD COLUMN IF NOT EXISTS whatsapp text',
   'invoice-void': 'ALTER TABLE invoices ADD COLUMN IF NOT EXISTS voided_at timestamptz',
   'doc-counters': 'CREATE TABLE IF NOT EXISTS doc_counters (kind text PRIMARY KEY, next_no bigint NOT NULL DEFAULT 1)',
+  'invoice-proofs': `CREATE TABLE IF NOT EXISTS invoice_proofs (invoice_id bigint PRIMARY KEY REFERENCES invoices(id) ON DELETE CASCADE, mime text NOT NULL DEFAULT 'image/jpeg', data text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
   'item-before-v2': `CREATE OR REPLACE FUNCTION sh_item_before() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.line_total_cents := round(NEW.qty * CASE
@@ -680,6 +688,77 @@ async function balance(q) {
   };
 }
 
+async function editInvoice(q, id, b) {
+  const rows = await q('SELECT id, kind, voided_at FROM invoices WHERE id = $1', [id]);
+  if (!rows.length) throw new Error('الفاتورة غير موجودة');
+  if (rows[0].voided_at) throw new Error('الفاتورة ملغية — مينفعش تتعدل');
+  const kind = rows[0].kind;
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (!items.length) throw new Error('الفاتورة من غير أصناف');
+  const paid = Number(b.paid_cents) || 0;
+  let sub = 0;
+  for (const it of items) {
+    const qty = Number(it.qty) || 0;
+    if (!(qty > 0)) throw new Error('الكمية لازم تكون أكبر من صفر');
+    const pr = kind === 'purchase'
+      ? (Number(it.unit_cost_cents) || Number(it.unit_price_cents) || 0)
+      : (Number(it.unit_price_cents) || 0);
+    if (pr < 0) throw new Error('السعر مينفعش يكون سالب');
+    sub += Math.round(qty * pr);
+  }
+  const newTotal = Math.max(0, sub - (Number(b.discount_cents) || 0) + (Number(b.tax_cents) || 0));
+  if (paid > newTotal) throw new Error('المدفوع (' + (paid / 100) + ') أكبر من إجمالي الفاتورة (' + (newTotal / 100) + ')');
+  await q(`UPDATE invoices SET discount_cents = $2, tax_cents = $3, notes = $4,
+             issued_at = COALESCE($5::timestamptz, issued_at), method = COALESCE($6, method)
+           WHERE id = $1`,
+    [id, Number(b.discount_cents) || 0, Number(b.tax_cents) || 0, b.notes || null,
+     b.issued_at ? new Date(b.issued_at).toISOString() : null, b.method || null]);
+  await q('DELETE FROM invoice_items WHERE invoice_id = $1', [id]);
+  for (const it of items) {
+    const price = kind === 'purchase'
+      ? (Number(it.unit_cost_cents) || Number(it.unit_price_cents) || 0)
+      : (Number(it.unit_price_cents) || 0);
+    let cost = Number(it.unit_cost_cents) || 0;
+    let pname = it.product_name || null;
+    if (it.variant_id) {
+      const v = await q('SELECT name, cost_price_cents FROM variants WHERE id = $1', [it.variant_id]);
+      if (v.length) {
+        if (!pname) pname = v[0].name;
+        if (kind === 'sale') cost = Number(v[0].cost_price_cents) || 0;
+      }
+    }
+    if (!cost) cost = kind === 'purchase' ? price : 0;
+    await q(`INSERT INTO invoice_items (invoice_id, kind, variant_id, product_name, qty, unit_price_cents, unit_cost_cents)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [id, kind, it.variant_id || null, pname, Number(it.qty) || 0, price, cost]);
+  }
+  await q('DELETE FROM payments WHERE invoice_id = $1', [id]);
+  const t = await q('SELECT total_cents FROM invoices WHERE id = $1', [id]);
+  const total = Number(t[0] && t[0].total_cents) || 0;
+  if (paid > total) throw new Error('المدفوع (' + (paid / 100) + ') أكبر من إجمالي الفاتورة (' + (total / 100) + ')');
+  if (paid > 0) {
+    await q(`INSERT INTO payments (invoice_id, direction, amount_cents, method, note)
+             VALUES ($1,$2,$3,$4,'تعديل الفاتورة')`, [id, kind === 'sale' ? 'in' : 'out', paid, b.method || 'cash']);
+  }
+  return { invoice: await invoiceWithItems(q, id) };
+}
+
+async function saveProof(q, id, b) {
+  const data = String(b.data || '');
+  if (!data) throw new Error('مفيش صورة');
+  if (data.length > 4 * 1024 * 1024) throw new Error('الصورة كبيرة أوي (الحد حوالي ٣ ميجا)');
+  await q(`INSERT INTO invoice_proofs (invoice_id, mime, data) VALUES ($1,$2,$3)
+           ON CONFLICT (invoice_id) DO UPDATE SET mime = EXCLUDED.mime, data = EXCLUDED.data, created_at = now()`,
+    [id, b.mime || 'image/jpeg', data]);
+  return { ok: true, bytes: data.length };
+}
+
+async function getProof(q, id) {
+  const rows = await q('SELECT mime, data FROM invoice_proofs WHERE invoice_id = $1', [id]);
+  if (!rows.length) return { proof: null };
+  return { proof: { mime: rows[0].mime, data: rows[0].data } };
+}
+
 async function voidInvoice(q, id) {
   const rows = await q('SELECT id, voided_at FROM invoices WHERE id = $1', [id]);
   if (!rows.length) throw new Error('الفاتورة غير موجودة');
@@ -747,7 +826,13 @@ async function handleApi(request, env) {
     else if (a === 'customers' && method === 'POST') result = await createParty(q, 'customers', await request.json(), 'customer');
     else if (a === 'factories' && method === 'PUT') result = await updateParty(q, 'factories', b1, await request.json(), 'factory');
     else if (a === 'customers' && method === 'PUT') result = await updateParty(q, 'customers', b1, await request.json(), 'customer');
-    else if ((a === 'factories' || a === 'customers') && method === 'DELETE') { await q(`DELETE FROM ${a} WHERE id = $1`, [b1]); result = { ok: true }; }
+    else if ((a === 'factories' || a === 'customers') && method === 'DELETE') {
+      const col = a === 'factories' ? 'factory_id' : 'customer_id';
+      const used = await q(`SELECT count(*)::int AS n FROM invoices WHERE ${col} = $1`, [b1]);
+      if (Number(used[0] && used[0].n) > 0) return err('عليه فواتير — مينفعش يتحذف. امسح فواتيره الأول أو سيبها.', 400);
+      await q(`DELETE FROM ${a} WHERE id = $1`, [b1]);
+      result = { ok: true };
+    }
     else if (a === 'treasury' && method === 'GET') result = await treasury(q);
     else if (a === 'cash-ledger' && method === 'GET') {
       result = await q(`SELECT 'payment' AS src, p.id, p.invoice_id, COALESCE(i.invoice_number,'') AS doc,
@@ -765,8 +850,17 @@ async function handleApi(request, env) {
     else if (a === 'purchases' && method === 'POST') result = await createInvoice(q, 'purchase', await request.json());
     else if (a === 'sales' && method === 'POST') result = await createInvoice(q, 'sale', await request.json());
     else if (a === 'invoices' && method === 'GET' && b1) result = { invoice: await invoiceWithItems(q, b2 || b1) };
-    else if (a === 'invoices' && method === 'DELETE') return err('الفواتير مابتتحذفش — استخدم «إلغاء الفاتورة»', 400);
+    else if (a === 'invoices' && method === 'DELETE') {
+      const v = await q('SELECT voided_at FROM invoices WHERE id = $1', [b1]);
+      if (!v.length) return err('الفاتورة غير موجودة', 404);
+      if (!v[0].voided_at) return err('الفاتورة الصادرة مابتتحذفش — اعمل «إلغاء» الأول وبعدها تقدر تحذفها', 400);
+      await q('DELETE FROM invoices WHERE id = $1', [b1]);
+      result = { ok: true };
+    }
+    else if (a === 'invoices' && method === 'PUT' && b1) result = await editInvoice(q, b1, await request.json());
     else if (a === 'invoices' && method === 'POST' && b2 === 'void') result = await voidInvoice(q, b1);
+    else if (a === 'invoices' && method === 'POST' && b2 === 'proof') result = await saveProof(q, b1, await request.json());
+    else if (a === 'invoices' && method === 'GET' && b2 === 'proof') result = await getProof(q, b1);
     else if (a === 'payments' && method === 'GET') {
       const rows = await q(`SELECT p.id, p.direction, p.amount_cents, p.method, p.note, p.paid_at, p.invoice_id, i.invoice_number, i.kind,
           COALESCE(f.name,c.name,'') AS party_name

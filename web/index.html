@@ -168,5 +168,279 @@
     });
   })();
   </script>
+  <script>
+  (function () {
+    // خروج + تعديل الفاتورة + صورة تحويل الفلوس
+    var HOST = 'https://shater-app-5ss.pages.dev';
+    var NATIVE = false;
+    try { NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()); } catch (e) {}
+    var BASE = NATIVE ? HOST : '';
+    function api(path, opts) {
+      return fetch(BASE + '/api/v2/' + path, opts).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) {
+          if (!r.ok) throw new Error((d && (d.error || d.message)) || ('خطأ ' + r.status));
+          return d;
+        });
+      });
+    }
+    function money(c) { return (Number(c || 0) / 100).toFixed(2); }
+    function cents(v) { return Math.round(Number(v || 0) * 100); }
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    }
+
+    /* ---------------- logout ---------------- */
+    var out = document.createElement('button');
+    out.id = 'ma-logout';
+    out.type = 'button';
+    out.textContent = '⏻ تسجيل الخروج';
+    out.style.cssText = 'display:inline-flex;position:fixed;left:16px;bottom:70px;z-index:9998;border:1px solid #e2e8f0;cursor:pointer;' +
+      'background:#fff;color:#b91c1c;font-family:Tajawal,system-ui,sans-serif;font-weight:700;font-size:13px;' +
+      'padding:10px 14px;border-radius:999px;box-shadow:0 6px 18px rgba(15,23,42,.12);align-items:center;gap:6px';
+    out.addEventListener('click', function () {
+      if (!window.confirm('تسجيل الخروج من التطبيق؟')) return;
+      try {
+        localStorage.removeItem('shater_sess');
+        localStorage.removeItem('shater_cred');
+        localStorage.removeItem('shater_name');
+      } catch (e) {}
+      try {
+        var pr = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences;
+        if (pr) { pr.remove({ key: 'shater_sess' }); pr.remove({ key: 'shater_cred' }); }
+      } catch (e) {}
+      if (window.shaterSignOut) { window.shaterSignOut(); return; }
+      location.reload();
+    });
+    window.addEventListener('load', function () {
+      if (!document.getElementById('ma-logout')) document.body.appendChild(out);
+    });
+
+    /* ---------------- modal shell ---------------- */
+    function modal(title, build) {
+      var old = document.getElementById('ma-modal');
+      if (old) old.parentNode.removeChild(old);
+      var ov = document.createElement('div');
+      ov.id = 'ma-modal';
+      ov.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(15,23,42,.5);display:flex;' +
+        'align-items:center;justify-content:center;padding:10px;font-family:Tajawal,system-ui,sans-serif;direction:rtl';
+      var card = document.createElement('div');
+      card.style.cssText = 'background:#fff;border-radius:16px;width:100%;max-width:560px;max-height:92vh;display:flex;' +
+        'flex-direction:column;overflow:hidden;box-shadow:0 24px 60px rgba(15,23,42,.3)';
+      var head = document.createElement('div');
+      head.style.cssText = 'background:#4f46e5;color:#fff;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;font-weight:700;font-size:15px';
+      head.innerHTML = '<span>' + esc(title) + '</span>';
+      var x = document.createElement('button');
+      x.type = 'button'; x.textContent = '✕';
+      x.style.cssText = 'border:0;background:transparent;color:#fff;font-size:18px;cursor:pointer;padding:0 4px';
+      x.onclick = function () { ov.parentNode && ov.parentNode.removeChild(ov); };
+      head.appendChild(x);
+      var body = document.createElement('div');
+      body.style.cssText = 'padding:14px 16px;overflow-y:auto;flex:1;font-size:14px;color:#0f172a';
+      card.appendChild(head); card.appendChild(body); ov.appendChild(card);
+      document.body.appendChild(ov);
+      build(body, function () { ov.parentNode && ov.parentNode.removeChild(ov); });
+      return ov;
+    }
+    function field(label, input) {
+      var w = document.createElement('label');
+      w.style.cssText = 'display:block;margin-bottom:10px';
+      var l = document.createElement('span');
+      l.textContent = label;
+      l.style.cssText = 'display:block;font-size:12px;color:#64748b;margin-bottom:4px';
+      input.style.cssText = 'width:100%;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:10px;padding:9px 10px;font-family:inherit;font-size:14px';
+      w.appendChild(l); w.appendChild(input);
+      return w;
+    }
+    function btn(text, bg, fg) {
+      var b = document.createElement('button');
+      b.type = 'button'; b.textContent = text;
+      b.style.cssText = 'border:0;border-radius:10px;padding:10px 18px;font-family:inherit;font-weight:700;font-size:14px;cursor:pointer;background:' + bg + ';color:' + fg;
+      return b;
+    }
+    function status(el) { return function (t, ok) { el.textContent = t; el.style.color = ok ? '#15803d' : '#b91c1c'; }; }
+
+    /* ---------------- edit invoice ---------------- */
+    window.maEditInvoice = function (id) {
+      Promise.all([api('invoices/' + id), api('variants').catch(function () { return { variants: [] }; })]).then(function (res) {
+        var inv = res[0].invoice || {};
+        var variants = res[1].variants || res[1].rows || [];
+        if (!inv.id) { alert('مش لاقي الفاتورة'); return; }
+        if (inv.voided_at) { alert('الفاتورة ملغية — مينفعش تتعدل'); return; }
+        var kind = inv.kind;
+        var lines = (inv.items || []).map(function (it) {
+          return {
+            variant_id: it.variant_id, product_name: it.product_name,
+            qty: Number(it.qty), price: Number(kind === 'purchase' ? it.unit_cost_cents : it.unit_price_cents) / 100
+          };
+        });
+        modal('تعديل الفاتورة ' + (inv.invoice_number || inv.id), function (body, close) {
+          var dateI = document.createElement('input'); dateI.type = 'date';
+          dateI.value = (inv.issued_at || inv.created_at || '').slice(0, 10);
+          var discI = document.createElement('input'); discI.type = 'number'; discI.step = '0.01'; discI.value = money(inv.discount_cents);
+          var taxI = document.createElement('input'); taxI.type = 'number'; taxI.step = '0.01'; taxI.value = money(inv.tax_cents);
+          var paidI = document.createElement('input'); paidI.type = 'number'; paidI.step = '0.01'; paidI.value = money(inv.paid_cents);
+          var noteI = document.createElement('input'); noteI.type = 'text'; noteI.value = inv.notes || '';
+          body.appendChild(field('التاريخ', dateI));
+          body.appendChild(field('الخصم (جنيه)', discI));
+          body.appendChild(field('الضريبة (جنيه)', taxI));
+          body.appendChild(field('المدفوع (جنيه)', paidI));
+          body.appendChild(field('ملاحظات', noteI));
+
+          var lab = document.createElement('div');
+          lab.textContent = 'الأصناف';
+          lab.style.cssText = 'font-size:13px;font-weight:700;color:#334155;margin:14px 0 6px';
+          body.appendChild(lab);
+          var list = document.createElement('div');
+          body.appendChild(list);
+
+          function draw() {
+            list.innerHTML = '';
+            lines.forEach(function (ln, idx) {
+              var row = document.createElement('div');
+              row.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:6px';
+              var name = document.createElement('div');
+              name.textContent = ln.product_name || ('صنف ' + (ln.variant_id || ''));
+              name.style.cssText = 'flex:1;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+              var q = document.createElement('input'); q.type = 'number'; q.step = '0.001'; q.value = ln.qty;
+              q.style.cssText = 'width:74px;border:1px solid #cbd5e1;border-radius:8px;padding:6px;font-family:inherit';
+              q.oninput = function () { ln.qty = Number(q.value) || 0; };
+              var p = document.createElement('input'); p.type = 'number'; p.step = '0.01'; p.value = ln.price;
+              p.style.cssText = 'width:88px;border:1px solid #cbd5e1;border-radius:8px;padding:6px;font-family:inherit';
+              p.oninput = function () { ln.price = Number(p.value) || 0; };
+              var del = document.createElement('button');
+              del.type = 'button'; del.textContent = '✕';
+              del.style.cssText = 'border:0;background:#fee2e2;color:#b91c1c;border-radius:8px;padding:6px 9px;cursor:pointer;font-weight:700';
+              del.onclick = function () { lines.splice(idx, 1); draw(); };
+              row.appendChild(name); row.appendChild(q); row.appendChild(p); row.appendChild(del);
+              list.appendChild(row);
+            });
+            if (!lines.length) {
+              var em = document.createElement('div');
+              em.textContent = 'مفيش أصناف — ضيف صنف';
+              em.style.cssText = 'font-size:12px;color:#94a3b8';
+              list.appendChild(em);
+            }
+          }
+          draw();
+
+          var addWrap = document.createElement('div');
+          addWrap.style.cssText = 'display:flex;gap:6px;margin-top:6px';
+          var sel = document.createElement('select');
+          sel.style.cssText = 'flex:1;border:1px solid #cbd5e1;border-radius:10px;padding:9px;font-family:inherit;font-size:13px';
+          sel.innerHTML = '<option value="">— ضيف صنف —</option>' + variants.map(function (v) {
+            return '<option value="' + v.id + '">' + esc(v.name) + '</option>';
+          }).join('');
+          var addB = btn('ضيف', '#e0e7ff', '#3730a3');
+          addB.onclick = function () {
+            var vid = Number(sel.value); if (!vid) return;
+            var v = variants.filter(function (x) { return Number(x.id) === vid; })[0] || {};
+            var pr = kind === 'purchase' ? Number(v.cost_price_cents || 0) : Number(v.selling_price_cents || 0);
+            lines.push({ variant_id: vid, product_name: v.name, qty: 1, price: pr / 100 });
+            draw();
+          };
+          addWrap.appendChild(sel); addWrap.appendChild(addB);
+          body.appendChild(addWrap);
+
+          var foot = document.createElement('div');
+          foot.style.cssText = 'display:flex;gap:8px;align-items:center;margin-top:16px;justify-content:flex-start;flex-wrap:wrap';
+          var save = btn('حفظ التعديل', '#4f46e5', '#fff');
+          var cancel = btn('إلغاء', '#f1f5f9', '#334155');
+          cancel.onclick = close;
+          var st = document.createElement('span');
+          st.style.cssText = 'font-size:12px;font-weight:700';
+          foot.appendChild(save); foot.appendChild(cancel); foot.appendChild(st);
+          body.appendChild(foot);
+
+          save.onclick = function () {
+            if (!lines.length) { status(st)('ضيف صنف واحد على الأقل'); return; }
+            save.disabled = true; save.textContent = 'بيحفظ...';
+            var payload = {
+              items: lines.map(function (ln) {
+                var c = cents(ln.price);
+                return { variant_id: ln.variant_id, product_name: ln.product_name, qty: ln.qty,
+                  unit_price_cents: c, unit_cost_cents: c };
+              }),
+              discount_cents: cents(discI.value), tax_cents: cents(taxI.value),
+              paid_cents: cents(paidI.value), notes: noteI.value,
+              issued_at: dateI.value ? dateI.value + 'T12:00:00' : null
+            };
+            api('invoices/' + id, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+              .then(function () { status(st)('تم الحفظ ✓', true); setTimeout(function () { location.reload(); }, 700); })
+              .catch(function (e) { save.disabled = false; save.textContent = 'حفظ التعديل'; status(st)(e.message || 'فشل الحفظ'); });
+          };
+        });
+      }).catch(function (e) { alert(e.message || 'حصل خطأ'); });
+    };
+
+    /* ---------------- payment proof image ---------------- */
+    function compress(file, cb) {
+      var fr = new FileReader();
+      fr.onload = function () {
+        var img = new Image();
+        img.onload = function () {
+          var w = img.width, h = img.height, m = 1400;
+          if (w > m || h > m) { var s = Math.min(m / w, m / h); w = Math.round(w * s); h = Math.round(h * s); }
+          var cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+          cv.getContext('2d').drawImage(img, 0, 0, w, h);
+          cb(cv.toDataURL('image/jpeg', 0.72));
+        };
+        img.src = fr.result;
+      };
+      fr.readAsDataURL(file);
+    }
+    window.maProof = function (id) {
+      modal('صورة تحويل الفلوس — الفاتورة ' + id, function (body, close) {
+        var box = document.createElement('div');
+        box.style.cssText = 'min-height:120px;border:1px dashed #cbd5e1;border-radius:12px;display:flex;align-items:center;' +
+          'justify-content:center;margin-bottom:12px;overflow:hidden;background:#f8fafc';
+        box.textContent = 'مفيش صورة';
+        box.style.color = '#94a3b8'; box.style.fontSize = '13px';
+        body.appendChild(box);
+        var pending = null;
+
+        function show(src) {
+          box.innerHTML = '';
+          var im = document.createElement('img');
+          im.src = src;
+          im.style.cssText = 'max-width:100%;max-height:320px;display:block';
+          box.appendChild(im);
+        }
+        api('invoices/' + id + '/proof').then(function (d) {
+          if (d && d.proof && d.proof.data) show(d.proof.data);
+        }).catch(function () {});
+
+        var file = document.createElement('input');
+        file.type = 'file'; file.accept = 'image/*';
+        file.style.cssText = 'display:block;margin-bottom:10px;font-family:inherit;font-size:13px';
+        file.onchange = function () {
+          var f = file.files && file.files[0];
+          if (!f) return;
+          compress(f, function (dataUrl) { pending = dataUrl; show(dataUrl); });
+        };
+        body.appendChild(field('اختار صورة التحويل', file));
+
+        var foot = document.createElement('div');
+        foot.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+        var save = btn('حفظ الصورة', '#4f46e5', '#fff');
+        var cancel = btn('إغلاق', '#f1f5f9', '#334155');
+        cancel.onclick = close;
+        var st = document.createElement('span');
+        st.style.cssText = 'font-size:12px;font-weight:700';
+        foot.appendChild(save); foot.appendChild(cancel); foot.appendChild(st);
+        body.appendChild(foot);
+        save.onclick = function () {
+          if (!pending) { status(st)('اختار صورة الأول'); return; }
+          save.disabled = true; save.textContent = 'بيحفظ...';
+          api('invoices/' + id + '/proof', { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: pending, mime: 'image/jpeg' }) })
+            .then(function () { status(st)('اتحفظت ✓', true); save.textContent = 'اتحفظت'; })
+            .catch(function (e) { save.disabled = false; save.textContent = 'حفظ الصورة'; status(st)(e.message || 'فشل الحفظ'); });
+        };
+      });
+    };
+  })();
+  </script>
 </body>
 </html>
