@@ -870,6 +870,11 @@ async function handleApi(request, env) {
       const t = await q(`SELECT COALESCE(sum(CASE WHEN direction='in' THEN amount_cents END),0)::bigint AS in_cents,
           COALESCE(sum(CASE WHEN direction='out' THEN amount_cents END),0)::bigint AS out_cents FROM payments`);
       result = { rows, totals: { in_cents: t[0].in_cents, out_cents: t[0].out_cents, net_cents: Number(t[0].in_cents) - Number(t[0].out_cents) } };
+    } else if (a === 'payments' && method === 'DELETE') {
+      const pr = await q('SELECT id, amount_cents FROM payments WHERE id = $1', [b1]);
+      if (!pr.length) return err('الدفعة غير موجودة', 404);
+      await q('DELETE FROM payments WHERE id = $1', [b1]);
+      result = { ok: true };
     } else if (a === 'payments' && method === 'POST') {
       const body = await request.json();
       const invoiceId = body.purchase_id || body.sale_id || body.invoice_id;

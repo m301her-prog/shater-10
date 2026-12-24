@@ -7,8 +7,8 @@ on:
       - main
 
 env:
-  APP_VERSION_CODE: '20'
-  APP_VERSION_NAME: '1.2.19'
+  APP_VERSION_CODE: '21'
+  APP_VERSION_NAME: '1.2.20'
 
 jobs:
   build:
