@@ -849,7 +849,8 @@ async function handleApi(request, env) {
     else if (a === 'balance' && method === 'GET') result = await balance(q);
     else if (a === 'purchases' && method === 'POST') result = await createInvoice(q, 'purchase', await request.json());
     else if (a === 'sales' && method === 'POST') result = await createInvoice(q, 'sale', await request.json());
-    else if (a === 'invoices' && method === 'GET' && b1) result = { invoice: await invoiceWithItems(q, b2 || b1) };
+    else if (a === 'invoices' && method === 'GET' && b1 && b2 !== 'proof') result = { invoice: await invoiceWithItems(q, b2 || b1) };
+    else if (a === 'invoices' && method === 'GET' && b2 === 'proof') result = await getProof(q, b1);
     else if (a === 'invoices' && method === 'DELETE') {
       const v = await q('SELECT voided_at FROM invoices WHERE id = $1', [b1]);
       if (!v.length) return err('الفاتورة غير موجودة', 404);
@@ -860,7 +861,6 @@ async function handleApi(request, env) {
     else if (a === 'invoices' && method === 'PUT' && b1) result = await editInvoice(q, b1, await request.json());
     else if (a === 'invoices' && method === 'POST' && b2 === 'void') result = await voidInvoice(q, b1);
     else if (a === 'invoices' && method === 'POST' && b2 === 'proof') result = await saveProof(q, b1, await request.json());
-    else if (a === 'invoices' && method === 'GET' && b2 === 'proof') result = await getProof(q, b1);
     else if (a === 'payments' && method === 'GET') {
       const rows = await q(`SELECT p.id, p.direction, p.amount_cents, p.method, p.note, p.paid_at, p.invoice_id, i.invoice_number, i.kind,
           COALESCE(f.name,c.name,'') AS party_name
