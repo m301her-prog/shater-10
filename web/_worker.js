@@ -876,6 +876,20 @@ async function handleApi(request, env) {
           FROM expenses e
         ORDER BY at DESC, id DESC LIMIT 500`);
     }
+    else if (a === 'voided-invoices' && method === 'GET') {
+      const pk = url.searchParams.get('party_kind');
+      const pid = url.searchParams.get('party_id');
+      const col = pk === 'factories' ? 'factory_id' : 'customer_id';
+      const params = [];
+      let where = 'i.voided_at IS NOT NULL';
+      if (pk && pid) { where += ` AND i.${col} = $1`; params.push(pid); }
+      result = { rows: await q(`SELECT i.id, i.kind, i.invoice_number, i.total_cents, i.voided_at, i.issued_at,
+          COALESCE(f.name, c.name, '') AS party_name, COALESCE(i.notes,'') AS notes,
+          (SELECT COALESCE(sum(it.line_total_cents),0)::bigint FROM invoice_items it WHERE it.invoice_id = i.id) AS subtotal_lines,
+          (SELECT count(*)::int FROM invoice_items it WHERE it.invoice_id = i.id) AS lines_count
+        FROM invoices i LEFT JOIN factories f ON f.id = i.factory_id LEFT JOIN customers c ON c.id = i.customer_id
+        WHERE ${where} ORDER BY i.voided_at DESC, i.id DESC LIMIT 300`, params) };
+    }
     else if (a === 'dashboard' && method === 'GET') result = await dashboard(q, url.searchParams.get('period') || 'all', url.searchParams.get('from'));
     else if (a === 'cashflow' && method === 'GET') result = await cashflow(q, url.searchParams.get('from'));
     else if (a === 'balance' && method === 'GET') result = await balance(q);
